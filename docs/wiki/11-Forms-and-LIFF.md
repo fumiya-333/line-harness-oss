@@ -141,7 +141,7 @@ interface FormField {
 - `name` の重複
 - `type` が SDK の `FormField.type`（`text`・`email`・`tel`・`number`・`textarea`・`select`・`radio`・`checkbox`・`date`）のどれでもない（`hidden`・未指定・文字列以外など。画面で答えられない欄になるため）
 - `name` に制御文字（U+0000〜U+001F、U+007F）が入っている（HTML が改行などを書き換えるため、画面で項目を見つけられなくなる）
-- `name` が `__proto__`・`constructor`・`prototype`（オブジェクトの予約キーと衝突するため）
+- `name` が `__proto__`・`constructor`・`prototype`（オブジェクトの予約キーと衝突するため）、または `_skipWebhook`・`_webhookVerified`・`_webhookResult`（送信時にサーバが消す・上書きする内部用のキーで、画面で答えても保存されないため）
 - 選択肢（`options`）か `showIf.in` の値に、LF 以外の制御文字（U+0000〜U+0009、U+000B〜U+001F、U+007F。CR を含む）が入っている（判定では CR を LF にそろえるが、保存時に早めに知らせる）
 - radio・select・checkbox の `options` が、空白だけでない文字列を 1 つ以上持つ配列になっていない（`options` が無い・空配列 `[]`・空白だけの選択肢・文字列でない選択肢。必須かどうかは問わない。選べる選択肢が無い欄や、空白の回答は「未回答」と区別できないため）
 - `name` が `x_username` の項目の type が `text` でない
@@ -164,6 +164,7 @@ interface FormField {
 
 - 公開 GET（`GET /api/forms/:id`）の応答に `showIfEnabled`（このときは `false`）と `formVersion` が増える。古い画面は無視する。
 - 途中保存（`POST /api/forms/:id/partial`）は、2 ページ版のフォーム（`x_username` の項目と webhook がある）だけが受け付ける。それ以外は 400、存在しないフォームは 404。2 ページ版でも、そのフォームの `fields` に無いキーは捨てる。LIFF 画面が送るのは 2 ページ版の 1 ページ目の項目だけなので、画面からの動作は変わらない（外部から直接呼んでいた使い方は変わる）。
+- 2 ページ版の画面は、途中保存の応答が成功（2xx）でなければ（開いた後に webhook が外されて 400 になった、など）、2 ページ目へ進まずに 1 ページ目に留まり、「フォームが更新されました。開き直してください」と出す（入力は画面に残る）。通信そのものの失敗は従来どおり次へ進む。成功したときの動作と送る JSON は従来どおり。
 - `PUT /api/webinars/:id/ctas` は、`showIf` を持つフォームを CTA に指定すると 400（`form_uses_show_if`）。
 
 **DB の変更（migration 073）**

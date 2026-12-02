@@ -649,6 +649,22 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
       /contains a control character/,
     ],
     [
+      'a conditional required field named _skipWebhook',
+      [
+        { name: 'topic', label: 't', type: 'radio', options: ['A', 'B'] },
+        { name: '_skipWebhook', label: 's', type: 'text', required: true, showIf: { field: 'topic', in: ['A'] } },
+      ],
+      /field name "_skipWebhook" is reserved/,
+    ],
+    [
+      'a field named _webhookVerified',
+      [
+        { name: 'topic', label: 't', type: 'radio', options: ['A', 'B'] },
+        { name: '_webhookVerified', label: 'v', type: 'text', showIf: { field: 'topic', in: ['A'] } },
+      ],
+      /field name "_webhookVerified" is reserved/,
+    ],
+    [
       'a conditional required field of type "hidden"',
       [
         { name: 'topic', label: 't', type: 'radio', options: ['A', 'B'] },
@@ -1089,6 +1105,57 @@ describe('stored definitions that fail the save-time check keep showIf off (DA r
     }, bindings);
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: string }).error).toMatch(warning);
+  });
+});
+
+describe('webhook control keys as field names (DA round 10, M1)', () => {
+  test.each(['_skipWebhook', '_webhookVerified'])(
+    'a stored showIf definition with a field named %s keeps showIf off; submit is exactly 9c089f1',
+    async (reserved) => {
+      const fields = [
+        { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', 'プログラミング'] },
+        { name: reserved, label: '詳細', type: 'text', required: true, showIf: { field: 'topic', in: ['AI活用'] } },
+      ];
+      mocks.getFormById.mockResolvedValue({ ...baseForm, fields: JSON.stringify(fields) });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { bindings } = env();
+
+      const res = await app().request('/api/forms/form-1', {}, bindings);
+      const data = ((await res.json()) as { data: { showIfEnabled: boolean } }).data;
+      expect(data.showIfEnabled).toBe(false);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toContain(`field name "${reserved}" is reserved`);
+
+      // 9c089f1: every required field is required, then the control key is
+      // removed before saving (unchanged).
+      const missing = await submit(bindings, { topic: 'プログラミング' }, null);
+      expect(missing.status).toBe(400);
+      expect(((await missing.json()) as { error: string }).error).toBe('詳細 は必須項目です');
+      const ok = await submit(bindings, { topic: 'AI活用', [reserved]: 'x' }, null);
+      expect(ok.status).toBe(201);
+      expect(savedSubmission()).toEqual({ topic: 'AI活用' });
+      warn.mockRestore();
+    },
+  );
+
+  test('a form without showIf may still have a field named _skipWebhook (as before)', async () => {
+    const plain = [
+      { name: 'name', label: 'お名前', type: 'text', required: true },
+      { name: '_skipWebhook', label: 's', type: 'text' },
+    ];
+    mocks.createForm.mockImplementation(async (_db, input: { fields: string }) => ({ ...baseForm, fields: input.fields }));
+    const { bindings } = env();
+    const created = await app(true).request('/api/forms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'f', fields: plain }),
+    }, bindings);
+    expect(created.status).toBe(201);
+
+    mocks.getFormById.mockResolvedValue({ ...baseForm, fields: JSON.stringify(plain) });
+    const ok = await submit(bindings, { name: '山田太郎', _skipWebhook: 'x' }, null);
+    expect(ok.status).toBe(201);
+    expect(savedSubmission()).toEqual({ name: '山田太郎' }); // removed as in 9c089f1
   });
 });
 

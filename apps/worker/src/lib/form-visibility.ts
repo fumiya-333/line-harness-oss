@@ -60,10 +60,22 @@ export interface FormVisibility {
 }
 
 /**
- * Field names refused on forms that use showIf: they collide with object
- * prototype keys, so a plain object and a JSON payload can disagree on them.
+ * Field names refused on forms that use showIf:
+ * - __proto__ / constructor / prototype collide with object prototype keys,
+ *   so a plain object and a JSON payload can disagree on them.
+ * - _skipWebhook / _webhookVerified are deleted from every submission after
+ *   the required check (old webhook control flags), and _webhookResult is
+ *   overwritten when a webhook rejects; an answer under these names would be
+ *   accepted on screen but never stored.
  */
-export const RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+export const RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  '_skipWebhook',
+  '_webhookVerified',
+  '_webhookResult',
+]);
 
 /** Returns the condition, or null when there is none or it is malformed. */
 export function parseShowIf(showIf: unknown): FormFieldShowIf | null {

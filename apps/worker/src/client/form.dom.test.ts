@@ -77,6 +77,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 async function mountForm(
   def: ReturnType<typeof formDef>,
   submitResponse: () => Response = () => jsonResponse({ success: true, data: { id: 's-1' } }, 201),
+  partialResponse: () => Response = () => jsonResponse({ success: true }),
 ) {
   document.body.innerHTML = '<div id="app"></div>';
   window.scrollTo = vi.fn() as unknown as typeof window.scrollTo;
@@ -92,6 +93,7 @@ async function mountForm(
       return jsonResponse({ success: true, data: { eligible: true, conditions: [] } });
     }
     if (url.endsWith('/submit')) return submitResponse();
+    if (url.endsWith('/partial')) return partialResponse();
     return jsonResponse({ success: true });
   }));
   vi.stubGlobal('liff', {
@@ -575,5 +577,64 @@ describe('the real page head (index.html) does not interfere with field lookup',
     submitForm('liff-form');
     await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
     expect(submitCalls(calls)[0].raw).toBe('{"data":{"memo":"x"}}');
+  });
+});
+
+describe('two-page X-Link form: the partial save response (DA round 10, M2)', () => {
+  const twoPageFields = [
+    { name: 'q1', label: 'Q1', type: 'radio', required: true, options: ['A', 'B'] },
+    { name: 'memo', label: 'メモ', type: 'text' },
+    { name: 'x_username', label: 'X ID', type: 'text', required: true },
+  ];
+  const page2Hidden = () => document.getElementById('form-page-2')!.hidden;
+
+  test('400 (e.g. the webhook was removed after opening): stays on page 1 and asks to reopen', async () => {
+    const { calls } = await mountForm(
+      formDef(twoPageFields, { hasSubmitWebhook: true }),
+      undefined,
+      () => jsonResponse({ success: false, error: 'Partial save is only available for two-page X-Link forms' }, 400),
+    );
+    chooseRadio('q1', 'A');
+    typeInto('memo', '<b>メモ</b>');
+    submitForm('survey-form');
+
+    await vi.waitFor(() =>
+      expect(document.querySelector('.form-error-msg')?.textContent).toBe('フォームが更新されました。開き直してください'),
+    );
+    expect(calls.filter((c) => c.url === '/api/forms/form-1/partial')).toHaveLength(1);
+    expect(page2Hidden()).toBe(true);
+    expect(document.getElementById('form-page-1')!.hidden).toBe(false);
+    // The button can be used again, and the answers stay on screen.
+    const nextBtn = document.getElementById('nextBtn') as HTMLButtonElement;
+    expect(nextBtn.disabled).toBe(false);
+    expect(nextBtn.textContent).toBe('次へ →');
+    expect((controlsNamed('memo')[0] as HTMLInputElement).value).toBe('<b>メモ</b>');
+    // The message is text, not HTML.
+    expect(document.querySelector('.form-error-msg')!.children).toHaveLength(0);
+  });
+
+  test('200: moves to page 2 with the same partial JSON as before', async () => {
+    const { calls } = await mountForm(formDef(twoPageFields, { hasSubmitWebhook: true }));
+    chooseRadio('q1', 'B');
+    typeInto('memo', ' memo ');
+    submitForm('survey-form');
+
+    await vi.waitFor(() => expect(page2Hidden()).toBe(false));
+    const partial = calls.filter((c) => c.url === '/api/forms/form-1/partial');
+    expect(partial).toHaveLength(1);
+    expect(partial[0].raw).toBe('{"data":{"q1":"B","memo":"memo"}}');
+    expect(document.querySelector('.form-error-msg')).toBeNull();
+  });
+
+  test('a network failure (fetch throws) still moves on, as before', async () => {
+    await mountForm(
+      formDef(twoPageFields, { hasSubmitWebhook: true }),
+      undefined,
+      () => { throw new TypeError('Failed to fetch'); },
+    );
+    chooseRadio('q1', 'A');
+    submitForm('survey-form');
+    await vi.waitFor(() => expect(page2Hidden()).toBe(false));
+    expect(document.querySelector('.form-error-msg')).toBeNull();
   });
 });

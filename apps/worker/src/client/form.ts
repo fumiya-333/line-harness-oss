@@ -655,12 +655,24 @@ function render(): void {
         }
       }
 
+      // A response that is not ok (e.g. 400 because the form changed after
+      // this page was opened and no longer takes partial saves) means the
+      // page-1 answers were not saved: stay on page 1 and ask to reopen the
+      // form. A network failure (fetch throws) moves on as before.
+      let partialRefused = false;
       try {
-        await apiCall(`/api/forms/${formDef.id}/partial`, {
+        const partialRes = await apiCall(`/api/forms/${formDef.id}/partial`, {
           method: 'POST',
           body: JSON.stringify({ data: surveyData }),
         });
+        partialRefused = !partialRes.ok;
       } catch { /* non-blocking */ }
+      if (partialRefused) {
+        nextBtn.disabled = false;
+        nextBtn.textContent = '次へ →';
+        showFieldError('フォームが更新されました。開き直してください');
+        return;
+      }
 
       // Transition to page 2
       document.getElementById('form-page-1')!.hidden = true;
