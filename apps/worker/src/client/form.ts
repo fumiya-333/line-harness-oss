@@ -10,6 +10,15 @@
  * URL format: https://liff.line.me/{LIFF_ID}?page=form&id={FORM_ID}
  */
 
+import {
+  evaluateFormVisibility,
+  formFieldWrapperAttrs,
+  normalizeAnswer,
+  PARTIAL_NOT_AVAILABLE_CODE,
+  type FormFieldShowIf,
+  type FormFieldType,
+} from '../lib/form-visibility.js';
+
 declare const liff: {
   init(config: { liffId: string }): Promise<void>;
   isLoggedIn(): boolean;
@@ -21,16 +30,18 @@ declare const liff: {
 };
 
 const UUID_STORAGE_KEY = 'lh_uuid';
-const FORM_VERSION = '2.1.0'; // cache buster
+const FORM_VERSION = '2.2.0'; // cache buster
 
 interface FormField {
   name: string;
   label: string;
-  type: 'text' | 'email' | 'tel' | 'number' | 'textarea' | 'select' | 'radio' | 'checkbox' | 'date';
+  type: FormFieldType;
   required?: boolean;
   options?: string[];
   placeholder?: string;
   columns?: number;
+  /** Show this field only when another field's answer is one of `in`. */
+  showIf?: FormFieldShowIf;
 }
 
 interface FormDef {
@@ -46,6 +57,10 @@ interface FormDef {
   onSubmitMessageContent?: string | null;
   onSubmitWebhookFailMessage?: string | null;
   consultationWebinarSlug?: string | null;
+  /** Server's run-time decision whether showIf takes effect (absent on old servers). */
+  showIfEnabled?: boolean;
+  /** Mark of this definition; sent back on submit when showIf takes effect. */
+  formVersion?: string;
 }
 
 interface ConsultationSlot {
@@ -114,10 +129,17 @@ const state: FormState = {
 // Replier pool loading state (shared between renderFormPage and attachXAutocomplete)
 let _replierPoolReady = false;
 
+/**
+ * On a screen where showIf takes effect, quotes are escaped too (values go
+ * into "..." attributes and field names are matched exactly). Otherwise the
+ * output is exactly that of 9c089f1, so forms without showIf render as before.
+ */
+let escapeQuotes = false;
+
 function escapeHtml(str: string): string {
   const div = document.createElement('div');
   div.textContent = str;
-  return div.innerHTML;
+  return escapeQuotes ? div.innerHTML.replace(/"/g, '&quot;') : div.innerHTML;
 }
 
 function apiCall(path: string, options?: RequestInit): Promise<Response> {
@@ -143,7 +165,11 @@ function getApp(): HTMLElement {
 
 // ========== Field Rendering ==========
 
-function renderField(field: FormField): string {
+/**
+ * `wrapperAttrs` goes into the field's `<div class="form-field">`. It is ''
+ * unless showIf takes effect, so the HTML is byte-for-byte that of 9c089f1.
+ */
+function renderField(field: FormField, wrapperAttrs = ''): string {
   const required = field.required ? ' required' : '';
   const placeholder = field.placeholder ? ` placeholder="${escapeHtml(field.placeholder)}"` : '';
   const requiredMark = field.required ? '<span class="required-mark">*</span>' : '';
@@ -151,7 +177,7 @@ function renderField(field: FormField): string {
   // If this is an x_username field, render a fuzzy-search autocomplete input
   if (field.name === 'x_username') {
     return `
-      <div class="form-field">
+      <div class="form-field"${wrapperAttrs}>
         <label class="form-label" for="field-${escapeHtml(field.name)}">
           ${escapeHtml(field.label)}${requiredMark}
         </label>
@@ -238,13 +264,97 @@ function renderField(field: FormField): string {
   }
 
   return `
-    <div class="form-field">
+    <div class="form-field"${wrapperAttrs}>
       <label class="form-label" for="field-${escapeHtml(field.name)}">
         ${escapeHtml(field.label)}${requiredMark}
       </label>
       ${inputHtml}
     </div>
   `;
+}
+
+// ========== Conditional Display (showIf) ==========
+
+// Field inputs are never looked up by putting the field name into a CSS
+// selector (a name like `a"b` would make it throw).
+type FieldInputElement = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+
+/** The form elements the fields are rendered into (one-page and two-page layouts). */
+const FIELD_CONTROLS_SELECTOR = [
+  '#liff-form input', '#liff-form select', '#liff-form textarea',
+  '#survey-form input', '#survey-form select', '#survey-form textarea',
+].join(', ');
+
+/**
+ * Elements with this name, in document order. Where showIf takes effect only
+ * the form's own input / select / textarea are searched, so other elements
+ * that carry a name attribute (e.g. <meta name="viewport"> in the page head)
+ * are never mistaken for a field. Otherwise the lookup is unchanged.
+ */
+function elementsNamed(name: string): HTMLElement[] {
+  if (state.formDef && showIfEnabled(state.formDef)) {
+    return Array.from(document.querySelectorAll<FieldInputElement>(FIELD_CONTROLS_SELECTOR)).filter(
+      (el) => el.name === name,
+    );
+  }
+  return Array.from(document.getElementsByName(name));
+}
+
+/** First element with this name (same as `[name="..."]` in document order). */
+function fieldInput(name: string): FieldInputElement | null {
+  return (elementsNamed(name)[0] as FieldInputElement | undefined) ?? null;
+}
+
+/** Checked radio / checkbox inputs with this name (same as `input[name="..."]:checked`). */
+function checkedInputs(name: string): HTMLInputElement[] {
+  return elementsNamed(name).filter(
+    (el): el is HTMLInputElement => el.tagName === 'INPUT' && (el as HTMLInputElement).checked,
+  );
+}
+
+/** Reads one field's current answer from the DOM (same shape as the submit payload). */
+function readFieldAnswer(field: FormField): string | string[] {
+  if (field.type === 'checkbox') return checkedInputs(field.name).map((el) => el.value);
+  if (field.type === 'radio') return checkedInputs(field.name)[0]?.value ?? '';
+  return fieldInput(field.name)?.value ?? '';
+}
+
+/**
+ * Whether showIf takes effect on this form. The server decides (fields have
+ * showIf, no submit webhook, no webinar CTA) and sends `showIfEnabled`; the
+ * screen never decides by itself. Without the flag every field is shown.
+ */
+function showIfEnabled(formDef: FormDef): boolean {
+  return formDef.showIfEnabled === true;
+}
+
+/** Names of fields currently hidden by `showIf`, evaluated against the live answers. */
+function hiddenFieldNames(): Set<string> {
+  const { formDef } = state;
+  if (!formDef || !showIfEnabled(formDef)) return new Set();
+  const answers: Record<string, unknown> = Object.create(null);
+  for (const field of formDef.fields) answers[field.name] = readFieldAnswer(field);
+  return evaluateFormVisibility(formDef.fields, answers).hiddenNames;
+}
+
+/** Re-evaluates every field's visibility and toggles `hidden` on its wrapper. */
+function refreshFieldVisibility(): void {
+  if (!state.formDef || !showIfEnabled(state.formDef)) return;
+  const hidden = hiddenFieldNames();
+  document.querySelectorAll<HTMLElement>('.form-field[data-field-name]').forEach((wrapper) => {
+    const name = wrapper.dataset.fieldName ?? '';
+    wrapper.hidden = hidden.has(name);
+  });
+}
+
+function attachVisibilityEvents(): void {
+  const { formDef } = state;
+  if (!formDef || !showIfEnabled(formDef)) return;
+  for (const id of ['survey-form', 'liff-form']) {
+    const form = document.getElementById(id);
+    form?.addEventListener('change', refreshFieldVisibility);
+    form?.addEventListener('input', refreshFieldVisibility);
+  }
 }
 
 // ========== Styles ==========
@@ -436,6 +546,7 @@ function injectStyles(): void {
 function render(): void {
   const { formDef, profile } = state;
   if (!formDef) return;
+  escapeQuotes = showIfEnabled(formDef);
 
   injectStyles();
   const app = getApp();
@@ -451,8 +562,22 @@ function render(): void {
   const xUsernameField = formDef.fields.find((f) => f.name === 'x_username');
   const hasTwoPages = !!xUsernameField && formDef.hasSubmitWebhook;
 
-  const surveyFieldsHtml = surveyFields.map(renderField).join('');
-  const xFieldHtml = xUsernameField ? renderField(xUsernameField) : '';
+  // Initial visibility with every field still unanswered, so conditional
+  // fields start hidden without a flash. refreshFieldVisibility() re-checks
+  // against the live DOM right after mounting.
+  const initialHidden = showIfEnabled(formDef)
+    ? evaluateFormVisibility(
+        formDef.fields,
+        Object.fromEntries(formDef.fields.map((f) => [f.name, f.type === 'checkbox' ? [] : ''])),
+      ).hiddenNames
+    : new Set<string>();
+  // Wrapper attributes only where showIf takes effect; otherwise '' so the
+  // HTML is exactly that of 9c089f1 (including fields without a name).
+  const renderWithVisibility = (f: FormField) =>
+    renderField(f, showIfEnabled(formDef) ? formFieldWrapperAttrs(f.name, initialHidden.has(f.name)) : '');
+
+  const surveyFieldsHtml = surveyFields.map(renderWithVisibility).join('');
+  const xFieldHtml = xUsernameField ? renderWithVisibility(xUsernameField) : '';
 
   if (hasTwoPages) {
     // ─── 2-page layout ───
@@ -487,23 +612,24 @@ function render(): void {
     document.getElementById('survey-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
 
-      // Validate survey fields
+      // Validate survey fields (fields hidden by showIf are skipped)
+      const hidden = hiddenFieldNames();
       for (const field of surveyFields) {
-        if (!field.required) continue;
+        if (!field.required || hidden.has(field.name)) continue;
         if (field.type === 'checkbox') {
-          const checked = document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]:checked`);
+          const checked = checkedInputs(field.name);
           if (checked.length === 0) {
             showFieldError(`${field.label} は必須項目です`);
             return;
           }
         } else if (field.type === 'radio') {
-          const checked = document.querySelector<HTMLInputElement>(`input[name="${field.name}"]:checked`);
+          const checked = checkedInputs(field.name)[0];
           if (!checked) {
             showFieldError(`${field.label} は必須項目です`);
             return;
           }
         } else {
-          const el = document.querySelector<HTMLInputElement>(`[name="${field.name}"]`);
+          const el = fieldInput(field.name);
           if (!el || !el.value.trim()) {
             showFieldError(`${field.label} は必須項目です`);
             return;
@@ -516,23 +642,42 @@ function render(): void {
       nextBtn.disabled = true;
       nextBtn.textContent = '保存中...';
 
+      // Two-page layout only exists with a webhook, where showIf is off:
+      // a plain object, as before.
       const surveyData: Record<string, unknown> = {};
       for (const field of surveyFields) {
+        if (hidden.has(field.name)) continue;
         if (field.type === 'checkbox') {
-          surveyData[field.name] = Array.from(document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]:checked`)).map((el) => el.value);
+          surveyData[field.name] = checkedInputs(field.name).map((el) => el.value);
         } else if (field.type === 'radio') {
-          surveyData[field.name] = document.querySelector<HTMLInputElement>(`input[name="${field.name}"]:checked`)?.value ?? '';
+          surveyData[field.name] = checkedInputs(field.name)[0]?.value ?? '';
         } else {
-          surveyData[field.name] = (document.querySelector<HTMLInputElement>(`[name="${field.name}"]`)?.value ?? '').trim();
+          surveyData[field.name] = (fieldInput(field.name)?.value ?? '').trim();
         }
       }
 
+      // Only the server's dedicated 400 (the form changed after this page was
+      // opened and no longer takes partial saves) keeps the page on page 1
+      // with a request to reopen the form. Any other failure — 500, other
+      // non-2xx, a body that is not JSON, a network error — moves on to page
+      // 2 as before, so the final submit can still record the answers.
+      let partialRefused = false;
       try {
-        await apiCall(`/api/forms/${formDef.id}/partial`, {
+        const partialRes = await apiCall(`/api/forms/${formDef.id}/partial`, {
           method: 'POST',
           body: JSON.stringify({ data: surveyData }),
         });
+        if (partialRes.status === 400) {
+          const body = await partialRes.json().catch(() => null) as { code?: unknown } | null;
+          partialRefused = body?.code === PARTIAL_NOT_AVAILABLE_CODE;
+        }
       } catch { /* non-blocking */ }
+      if (partialRefused) {
+        nextBtn.disabled = false;
+        nextBtn.textContent = '次へ →';
+        showFieldError('フォームが更新されました。開き直してください');
+        return;
+      }
 
       // Transition to page 2
       document.getElementById('form-page-1')!.hidden = true;
@@ -557,7 +702,7 @@ function render(): void {
     attachFormEvents();
   } else {
     // ─── Single page layout (original) ───
-    const fieldsHtml = formDef.fields.map(renderField).join('');
+    const fieldsHtml = formDef.fields.map(renderWithVisibility).join('');
     app.innerHTML = `
       <div class="form-page">
         <div class="form-header">
@@ -935,27 +1080,16 @@ function collectFormData(): Record<string, unknown> {
   const { formDef } = state;
   if (!formDef) return {};
 
-  const result: Record<string, unknown> = {};
+  // With showIf in effect, use a null-prototype object so the payload has
+  // exactly the keys the visibility check read. Otherwise keep the plain
+  // object used before showIf existed, so the JSON sent is unchanged.
+  const result: Record<string, unknown> = showIfEnabled(formDef) ? Object.create(null) : {};
+  // Answers to fields hidden by showIf are not sent (the server drops them too).
+  const hidden = hiddenFieldNames();
 
   for (const field of formDef.fields) {
-    if (field.type === 'checkbox') {
-      const checked = Array.from(
-        document.querySelectorAll<HTMLInputElement>(
-          `input[name="${field.name}"]:checked`,
-        ),
-      ).map((el) => el.value);
-      result[field.name] = checked;
-    } else if (field.type === 'radio') {
-      const checked = document.querySelector<HTMLInputElement>(
-        `input[name="${field.name}"]:checked`,
-      );
-      result[field.name] = checked?.value ?? '';
-    } else {
-      const el = document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
-        `[name="${field.name}"]`,
-      );
-      result[field.name] = el?.value ?? '';
-    }
+    if (hidden.has(field.name)) continue;
+    result[field.name] = readFieldAnswer(field);
   }
 
   return result;
@@ -964,24 +1098,27 @@ function collectFormData(): Record<string, unknown> {
 function validateForm(): string | null {
   const { formDef } = state;
   if (!formDef) return null;
+  const hidden = hiddenFieldNames();
+
+  const useServerRule = showIfEnabled(formDef);
 
   for (const field of formDef.fields) {
-    if (!field.required) continue;
+    if (!field.required || hidden.has(field.name)) continue;
+
+    // With showIf, "unanswered" is decided exactly as on the server
+    // (normalizeAnswer: blank strings, blank-only checkbox values, line
+    // breaks), so a request the server would refuse is stopped here.
+    if (useServerRule) {
+      if (normalizeAnswer(field.type, readFieldAnswer(field)) === null) return `${field.label} は必須項目です`;
+      continue;
+    }
 
     if (field.type === 'checkbox') {
-      const checked = document.querySelectorAll<HTMLInputElement>(
-        `input[name="${field.name}"]:checked`,
-      );
-      if (checked.length === 0) return `${field.label} は必須項目です`;
+      if (checkedInputs(field.name).length === 0) return `${field.label} は必須項目です`;
     } else if (field.type === 'radio') {
-      const checked = document.querySelector<HTMLInputElement>(
-        `input[name="${field.name}"]:checked`,
-      );
-      if (!checked) return `${field.label} は必須項目です`;
+      if (!checkedInputs(field.name)[0]) return `${field.label} は必須項目です`;
     } else {
-      const el = document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
-        `[name="${field.name}"]`,
-      );
+      const el = fieldInput(field.name);
       if (!el || !el.value.trim()) return `${field.label} は必須項目です`;
     }
   }
@@ -1074,6 +1211,10 @@ async function submitForm(): Promise<void> {
     }
 
     const body: Record<string, unknown> = { data };
+    // With showIf, the server checks that the answers were built from the
+    // current definition (409 otherwise). Not sent when showIf is off, so the
+    // request is exactly that of 9c089f1 there.
+    if (showIfEnabled(state.formDef) && state.formDef.formVersion) body.formVersion = state.formDef.formVersion;
     if (state.refTrackedLinkId) body.trackedLinkId = state.refTrackedLinkId;
     console.log('Submitting to:', `/api/forms/${state.formDef.id}/submit`);
 
@@ -1087,7 +1228,9 @@ async function submitForm(): Promise<void> {
       const errText = await res.text().catch(() => '');
       let errMsg = '送信に失敗しました';
       try { const errData = JSON.parse(errText); errMsg = errData.error || errMsg; } catch { errMsg = errText || errMsg; }
-      throw new Error(`${res.status}: ${errMsg}`);
+      // 409: the form changed since this screen was opened; show the server's
+      // "reopen the form" message as is.
+      throw new Error(res.status === 409 ? errMsg : `${res.status}: ${errMsg}`);
     }
 
     if (state.formDef.consultationWebinarSlug) {
@@ -1168,6 +1311,7 @@ function attachXAutocomplete(): void {
 
   function selectSuggestion(username: string): void {
     input!.value = username;
+    refreshFieldVisibility(); // .value changes fire no input/change event
     state.verifiedXUsername = username;
     hideSuggestions();
     input!.focus();
@@ -1281,7 +1425,10 @@ function attachXAutocomplete(): void {
         // Allow submit for any verified user (server-side webhook does final eligibility check)
         if (!verifyData.userNotFound) {
           state.verifiedXUsername = clean;
-          if (input) input.value = clean; // normalize input (strip @)
+          if (input) {
+            input.value = clean; // normalize input (strip @)
+            refreshFieldVisibility(); // .value changes fire no input/change event
+          }
         }
       }
     } catch {
@@ -1408,6 +1555,8 @@ function attachFormEvents(): void {
     void submitForm();
   });
   attachXAutocomplete();
+  attachVisibilityEvents();
+  refreshFieldVisibility(); // no-op for forms without showIf
 }
 
 // ========== Init ==========

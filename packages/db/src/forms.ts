@@ -258,6 +258,15 @@ export async function updateForm(
   return getFormById(db, id);
 }
 
+/** True when a webinar CTA card links to this form (webinar_ctas.form_id). */
+export async function isFormUsedByWebinar(db: D1Database, formId: string): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT 1 AS used FROM webinar_ctas WHERE form_id = ? LIMIT 1`)
+    .bind(formId)
+    .first<{ used: number }>();
+  return Boolean(row);
+}
+
 export async function deleteForm(db: D1Database, id: string): Promise<void> {
   // フォームを参照しているウェビナー CTA カードも同時に削除する。宙吊りの
   // form_id が残ると、放置運用中のオートウェビナーでカードだけ出続けて

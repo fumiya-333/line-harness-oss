@@ -1082,6 +1082,44 @@ describe('webinar CTA cards', () => {
     expect(dbMocks.replaceWebinarCtas).not.toHaveBeenCalled();
   });
 
+  test('PUT ctas — showIf（条件表示）を持つフォームは 400 で何も書かない', async () => {
+    dbMocks.getWebinarById.mockResolvedValue(makeWebinar());
+    dbMocks.getFormById.mockResolvedValue({
+      id: 'form-1',
+      is_active: 1,
+      fields: JSON.stringify([
+        { name: 'topic', label: 'テーマ', type: 'radio', options: ['A', 'B'] },
+        { name: 'b_only', label: 'B用', type: 'text', showIf: { field: 'topic', in: ['B'] } },
+      ]),
+    });
+    const res = await req('/api/webinars/w1/ctas', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ctas: [{
+        atSeconds: 0, kind: 'form', title: 't', buttonLabel: 'b', formId: 'form-1',
+      }] }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('form_uses_show_if');
+    expect(dbMocks.replaceWebinarCtas).not.toHaveBeenCalled();
+  });
+
+  test('PUT ctas — showIf の無いフォーム（fields あり）は従来どおり紐付けできる', async () => {
+    dbMocks.getWebinarById.mockResolvedValue(makeWebinar());
+    dbMocks.getFormById.mockResolvedValue({
+      id: 'form-1',
+      is_active: 1,
+      fields: JSON.stringify([{ name: 'topic', label: 'テーマ', type: 'radio', options: ['A', 'B'] }]),
+    });
+    dbMocks.replaceWebinarCtas.mockResolvedValue(1);
+    const res = await req('/api/webinars/w1/ctas', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ctas: [{
+        atSeconds: 0, kind: 'form', title: 't', buttonLabel: 'b', formId: 'form-1',
+      }] }),
+    });
+    expect(res.status).toBe(200);
+  });
+
   test('PUT ctas — url kind は https 必須', async () => {
     dbMocks.getWebinarById.mockResolvedValue(makeWebinar());
     const bad = await req('/api/webinars/w1/ctas', {

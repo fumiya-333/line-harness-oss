@@ -5,6 +5,7 @@ import {
   getFormById,
   createForm,
   updateForm,
+  isFormUsedByWebinar,
   deleteForm,
   getFormSubmissions,
   createFormSubmission,
@@ -27,6 +28,18 @@ import type {
 } from '@line-crm/db';
 import type { Env } from '../index.js';
 import { awardActivityMileage } from '../services/activity-mileage.js';
+import {
+  canonicalJson,
+  conditionsEnabled,
+  fieldDefinitionError,
+  evaluateFormVisibility,
+  formHasConditions,
+  normalizeAnswer,
+  PARTIAL_NOT_AVAILABLE_CODE,
+  validateAnswerOptions,
+  validateAnswerShapes,
+  validateFieldConditions,
+} from '../lib/form-visibility.js';
 
 const forms = new Hono<Env>();
 
@@ -121,9 +134,63 @@ function publicWebhookConfig(row: DbForm): {
   }
 }
 
+/** The stored fields JSON as an array (invalid or non-array → []). */
+function parseStoredFields(fieldsJson: string | null | undefined): unknown[] {
+  try {
+    const parsed: unknown = JSON.parse(fieldsJson || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether showIf takes effect on this form right now — the single source of
+ * truth for the LIFF client (via the public GET's `showIfEnabled`) and for
+ * submit. True only when the fields have a showIf, there is no submit webhook
+ * and no webinar CTA links to the form. Decided from the DB state at the time
+ * of the request, so a webhook or CTA added later (even concurrently with a
+ * showIf edit) simply turns showIf off; nothing is dropped then.
+ */
+async function showIfEnabledFor(db: D1Database, form: DbForm, fields: unknown[]): Promise<boolean> {
+  const hasSubmitWebhook = Boolean(form.on_submit_webhook_url);
+  if (hasSubmitWebhook || !formHasConditions(fields)) return false;
+  const definitionError = fieldDefinitionError(fields);
+  if (definitionError) {
+    // The definition would not pass today's save-time check (saved by an
+    // older worker or written to the DB directly), so showIf stays off and
+    // the form behaves as 9c089f1. One line so it can be fixed; the message
+    // names the form and its fields only, never answers or secrets.
+    console.warn(`[forms] showIf disabled for form ${form.id}: ${definitionError}; fix the form definition`);
+    return false;
+  }
+  const usedByWebinar = await isFormUsedByWebinar(db, form.id);
+  return conditionsEnabled(fields, { hasSubmitWebhook, usedByWebinar });
+}
+
+/** Message returned (409) when the screen was built from an outdated definition. */
+const FORM_CHANGED_MESSAGE = 'フォームが更新されました。開き直してください';
+
+/**
+ * Mark of the definition a LIFF screen was built from: `v2:<1|0>:<hash>`,
+ * where 1/0 is whether showIf took effect and the hash is the first 16 hex
+ * digits of SHA-256 over the canonical JSON of `fields` (everything display
+ * and submit checks depend on). Returned by the public GET and sent back on
+ * submit. It changes when the fields change or a webhook / webinar CTA turns
+ * showIf on or off — but not when answers are saved (submit_count and
+ * updated_at change on every submit, so they are deliberately not part of it).
+ */
+async function formVersionMark(fields: unknown[], showIfEnabled: boolean): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalJson(fields)));
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  return `v2:${showIfEnabled ? 1 : 0}:${hex.slice(0, 16)}`;
+}
+
 function serializePublicForm(
   row: DbForm,
   consultationWebinarSlug: string | null = null,
+  showIfEnabled = false,
+  formVersion: string | null = null,
 ) {
   return {
     id: row.id,
@@ -138,6 +205,12 @@ function serializePublicForm(
     // CTA. The slug is public routing information; menu/staff IDs remain
     // server-side authorities and are never accepted from the browser.
     consultationWebinarSlug,
+    // The server's run-time decision (showIfEnabledFor). The LIFF client
+    // follows only this flag; older clients ignore it and show every field.
+    showIfEnabled,
+    // Sent back on submit; a showIf form refuses answers built from another
+    // version of the definition (409, FORM_CHANGED_MESSAGE).
+    formVersion,
     ...publicWebhookConfig(row),
   };
 }
@@ -206,12 +279,17 @@ forms.get('/api/forms/:id', async (c) => {
     if (!form) {
       return c.json({ success: false, error: 'Form not found' }, 404);
     }
-    const data = c.get('staff')
-      ? serializeForm(form, { liffId: (await resolveDefaultLineAccount(c.env.DB))?.liff_id ?? null })
-      : serializePublicForm(
-          form,
-          await consultationWebinarSlugForForm(c.env.DB, id),
-        );
+    let data;
+    if (c.get('staff')) {
+      data = serializeForm(form, { liffId: (await resolveDefaultLineAccount(c.env.DB))?.liff_id ?? null });
+    } else {
+      const slug = await consultationWebinarSlugForForm(c.env.DB, id);
+      const fields = parseStoredFields(form.fields);
+      // If this lookup fails, the GET fails (500) rather than serving the
+      // form with showIfEnabled: false.
+      const showIfEnabled = await showIfEnabledFor(c.env.DB, form, fields);
+      data = serializePublicForm(form, slug, showIfEnabled, await formVersionMark(fields, showIfEnabled));
+    }
     return c.json({ success: true, data });
   } catch (err) {
     console.error('GET /api/forms/:id error:', err);
@@ -241,6 +319,12 @@ forms.post('/api/forms', async (c) => {
 
     if (!body.name) {
       return c.json({ success: false, error: 'name is required' }, 400);
+    }
+    const conditionError = validateFieldConditions(body.fields, {
+      hasSubmitWebhook: Boolean(body.onSubmitWebhookUrl),
+    });
+    if (conditionError) {
+      return c.json({ success: false, error: conditionError }, 400);
     }
 
     const form = await createForm(c.env.DB, {
@@ -289,6 +373,40 @@ forms.put('/api/forms/:id', async (c) => {
       ogDescription?: string | null;
       ogImageUrl?: string | null;
     }>();
+
+    // Early warning only (not atomic): refuse an update that would combine
+    // showIf with a submit webhook or a webinar CTA. Whether showIf actually
+    // takes effect is decided at run time from the form's state at that
+    // moment (showIfEnabledFor), so a combination that slips past this check
+    // through concurrent writes just turns showIf off.
+    const sendsShowIf = Array.isArray(body.fields) && formHasConditions(body.fields);
+    if (sendsShowIf || Boolean(body.onSubmitWebhookUrl)) {
+      const current = await getFormById(c.env.DB, id);
+      if (current) {
+        let nextFields: unknown = body.fields;
+        if (nextFields === undefined) {
+          try {
+            nextFields = JSON.parse(current.fields || '[]');
+          } catch {
+            nextFields = [];
+          }
+        }
+        const nextWebhook =
+          body.onSubmitWebhookUrl !== undefined ? body.onSubmitWebhookUrl : current.on_submit_webhook_url;
+        const conditionError = validateFieldConditions(nextFields, {
+          hasSubmitWebhook: Boolean(nextWebhook),
+        });
+        if (conditionError) {
+          return c.json({ success: false, error: conditionError }, 400);
+        }
+        if (sendsShowIf && (await isFormUsedByWebinar(c.env.DB, id))) {
+          return c.json(
+            { success: false, error: 'fields: showIf cannot be used on a form that a webinar CTA uses' },
+            400,
+          );
+        }
+      }
+    }
 
     // Only include fields that were explicitly sent (avoid undefined → null conversion)
     const updates: Record<string, unknown> = {};
@@ -399,9 +517,63 @@ forms.post('/api/forms/:id/partial', async (c) => {
       return c.json({ success: false, error: 'Friend not found' }, 404);
     }
 
+    // Partial saves are tied to a real form, and only that form's own field
+    // names are merged into the friend's metadata (unknown keys are dropped).
+    const form = await getFormById(c.env.DB, c.req.param('id'));
+    if (!form) {
+      return c.json({ success: false, error: 'Form not found' }, 404);
+    }
+    let fields: unknown = [];
+    try {
+      fields = JSON.parse(form.fields || '[]');
+    } catch {
+      fields = [];
+    }
+    if (!Array.isArray(fields)) fields = [];
+    const fieldList = fields as unknown[];
+
+    // Partial saves exist only for the two-page X-Link form (an x_username
+    // field and a submit webhook); the LIFF client calls /partial for nothing
+    // else. A form where showIf takes effect never has a webhook, so it can
+    // never receive a partial save.
+    const isTwoPageForm =
+      Boolean(form.on_submit_webhook_url) &&
+      fieldList.some(
+        (f) => f !== null && typeof f === 'object' && (f as { name?: unknown }).name === 'x_username',
+      );
+    if (!isTwoPageForm) {
+      return c.json(
+        {
+          success: false,
+          error: 'Partial save is only available for two-page X-Link forms',
+          // Lets the two-page page tell "this form no longer takes partial
+          // saves" (reopen the form) from other failures (move on as before).
+          code: PARTIAL_NOT_AVAILABLE_CODE,
+        },
+        400,
+      );
+    }
+
+    // Keys the LIFF page sends for each field: `surveyData[field.name]`, i.e.
+    // the name converted to a string (a stored numeric name 123 arrives as
+    // "123"), so compare in that same form.
+    const fieldNames = new Set(
+      fieldList
+        .filter((f): f is { name?: unknown } => f !== null && typeof f === 'object')
+        .map((f) => String(f.name)),
+    );
+    // Null-prototype so a defined field literally named "__proto__" is kept as
+    // a key, exactly as the previous `{ ...body.data }` spread did.
+    const partialData: Record<string, unknown> = Object.create(null);
+    const sent: Record<string, unknown> =
+      body.data !== null && typeof body.data === 'object' ? body.data : {};
+    for (const key of Object.keys(sent)) {
+      if (fieldNames.has(key)) partialData[key] = sent[key];
+    }
+
     // Save survey data to friend metadata (merge with existing)
     const existingMeta = friend.metadata ? JSON.parse(friend.metadata) : {};
-    const merged = { ...existingMeta, ...body.data };
+    const merged = { ...existingMeta, ...partialData };
     await c.env.DB.prepare(
       'UPDATE friends SET metadata = ?, updated_at = ? WHERE id = ?',
     ).bind(JSON.stringify(merged), jstNow(), friend.id).run();
@@ -428,6 +600,8 @@ forms.post('/api/forms/:id/submit', async (c) => {
     const body = await c.req.json<{
       data?: Record<string, unknown>;
       trackedLinkId?: string;
+      /** formVersion from the public GET the screen was built from (LIFF, showIf forms only). */
+      formVersion?: unknown;
     }>();
 
     const submissionData = body.data ?? {};
@@ -442,18 +616,67 @@ forms.post('/api/forms/:id/submit', async (c) => {
     }
     const friendId = friend.id;
 
-    // Validate required fields
     const fields = JSON.parse(form.fields || '[]') as Array<{
       name: string;
       label: string;
       type: string;
       required?: boolean;
+      showIf?: unknown;
     }>;
 
-    for (const field of fields) {
+    // Conditional display (showIf) — decided now from the DB state
+    // (showIfEnabledFor: showIf present, no webhook, no webinar CTA). When it
+    // does not take effect, this block is skipped entirely and the form
+    // behaves exactly as before: nothing is dropped, every required field is
+    // required — even if the screen was opened while showIf was on.
+    const showIfEnabled = Array.isArray(fields) && (await showIfEnabledFor(c.env.DB, form, fields));
+
+    // The definition the screen was built from must still be the current one
+    // when showIf is involved: either it takes effect now, or the screen was
+    // built while it did (mark "v2:1:…"). Otherwise answers could be judged
+    // against conditions the person never saw. Nothing is saved; reopening
+    // the form loads the current definition. Forms without showIf (and
+    // screens that never used it, e.g. the webinar player or older LIFF
+    // screens) do not send or need the mark, exactly as before.
+    const sentMark = typeof body.formVersion === 'string' ? body.formVersion : null;
+    const screenUsedShowIf = sentMark !== null && sentMark.startsWith('v2:1:');
+    if (
+      (showIfEnabled || screenUsedShowIf) &&
+      sentMark !== (await formVersionMark(Array.isArray(fields) ? fields : [], showIfEnabled))
+    ) {
+      return c.json({ success: false, error: FORM_CHANGED_MESSAGE }, 409);
+    }
+    let visible: boolean[] | null = null;
+    if (showIfEnabled) {
+      // Every answer sent for a defined field must have its type's shape
+      // (checkbox: string[], others: string), hidden ones included, and a
+      // chosen radio / select / checkbox value must be one of the options.
+      const shapeError =
+        validateAnswerShapes(fields, submissionData) ?? validateAnswerOptions(fields, submissionData);
+      if (shapeError) {
+        return c.json({ success: false, error: `Invalid answer: ${shapeError}` }, 400);
+      }
+      // Evaluated against the submitted answers. Answers to fields whose
+      // condition is not met are dropped before anything reads
+      // submissionData (storage, metadata, reply), even if the client sent them.
+      const visibility = evaluateFormVisibility(fields, submissionData);
+      for (const name of visibility.hiddenNames) {
+        delete submissionData[name];
+      }
+      visible = visibility.visible;
+    }
+
+    // Validate required fields. With showIf enabled, hidden fields are not
+    // required, and a blank string or an empty checkbox counts as unanswered
+    // (same as the LIFF client).
+    for (const [index, field] of fields.entries()) {
+      if (visible && !visible[index]) continue;
       if (field.required) {
         const val = submissionData[field.name];
-        if (val === undefined || val === null || val === '') {
+        const unanswered = showIfEnabled
+          ? normalizeAnswer(field.type, val) === null
+          : val === undefined || val === null || val === '';
+        if (unanswered) {
           return c.json(
             { success: false, error: `${field.label} は必須項目です` },
             400,

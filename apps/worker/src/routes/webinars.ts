@@ -57,6 +57,7 @@ import {
   WebinarConsultationError,
 } from '../services/webinar-consultation-booking.js';
 import { signWebinarToken, verifyWebinarToken } from '../lib/webinar-token.js';
+import { storedFieldsHaveConditions } from '../lib/form-visibility.js';
 import {
   awardWebinarCtaMileage,
   awardWebinarPositionMileage,
@@ -1021,6 +1022,11 @@ webinarRoutes.put('/api/webinars/:id/ctas', async (c) => {
     }
     if (forms.some((f) => f && !f.is_active)) {
       return c.json({ success: false, error: 'form_inactive' }, 400);
+    }
+    // The webinar player shows and requires every field, so a form that uses
+    // showIf (conditional display, LIFF one-page forms only) cannot be linked.
+    if (forms.some((f) => f && storedFieldsHaveConditions(f.fields))) {
+      return c.json({ success: false, error: 'form_uses_show_if' }, 400);
     }
     const count = await replaceWebinarCtas(c.env.DB, id, cleaned);
     return c.json({ success: true, data: { count } });
