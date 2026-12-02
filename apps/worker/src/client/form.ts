@@ -12,7 +12,7 @@
 
 import {
   evaluateFormVisibility,
-  formHasConditions,
+  conditionsEnabled,
   wrapFormFieldHtml,
   type FormFieldShowIf,
 } from '../lib/form-visibility.js';
@@ -282,10 +282,18 @@ function readFieldAnswer(field: FormField): string | string[] {
   return fieldInput(field.name)?.value ?? '';
 }
 
+/**
+ * showIf applies only to forms without a submit webhook (one-page forms).
+ * On other forms it is ignored entirely, exactly as on the server.
+ */
+function showIfEnabled(formDef: FormDef): boolean {
+  return conditionsEnabled(formDef.fields, formDef.hasSubmitWebhook);
+}
+
 /** Names of fields currently hidden by `showIf`, evaluated against the live answers. */
 function hiddenFieldNames(): Set<string> {
   const { formDef } = state;
-  if (!formDef || !formHasConditions(formDef.fields)) return new Set();
+  if (!formDef || !showIfEnabled(formDef)) return new Set();
   const answers: Record<string, unknown> = Object.create(null);
   for (const field of formDef.fields) answers[field.name] = readFieldAnswer(field);
   return evaluateFormVisibility(formDef.fields, answers).hiddenNames;
@@ -293,7 +301,7 @@ function hiddenFieldNames(): Set<string> {
 
 /** Re-evaluates every field's visibility and toggles `hidden` on its wrapper. */
 function refreshFieldVisibility(): void {
-  if (!state.formDef || !formHasConditions(state.formDef.fields)) return;
+  if (!state.formDef || !showIfEnabled(state.formDef)) return;
   const hidden = hiddenFieldNames();
   document.querySelectorAll<HTMLElement>('.form-field[data-field-name]').forEach((wrapper) => {
     const name = wrapper.dataset.fieldName ?? '';
@@ -303,7 +311,7 @@ function refreshFieldVisibility(): void {
 
 function attachVisibilityEvents(): void {
   const { formDef } = state;
-  if (!formDef || !formHasConditions(formDef.fields)) return;
+  if (!formDef || !showIfEnabled(formDef)) return;
   for (const id of ['survey-form', 'liff-form']) {
     const form = document.getElementById(id);
     form?.addEventListener('change', refreshFieldVisibility);
@@ -518,7 +526,7 @@ function render(): void {
   // Initial visibility with every field still unanswered, so conditional
   // fields start hidden without a flash. refreshFieldVisibility() re-checks
   // against the live DOM right after mounting.
-  const initialHidden = formHasConditions(formDef.fields)
+  const initialHidden = showIfEnabled(formDef)
     ? evaluateFormVisibility(
         formDef.fields,
         Object.fromEntries(formDef.fields.map((f) => [f.name, f.type === 'checkbox' ? [] : ''])),
@@ -592,7 +600,7 @@ function render(): void {
       nextBtn.disabled = true;
       nextBtn.textContent = '保存中...';
 
-      const surveyData: Record<string, unknown> = {};
+      const surveyData: Record<string, unknown> = Object.create(null);
       for (const field of surveyFields) {
         if (hidden.has(field.name)) continue;
         if (field.type === 'checkbox') {
@@ -1012,7 +1020,9 @@ function collectFormData(): Record<string, unknown> {
   const { formDef } = state;
   if (!formDef) return {};
 
-  const result: Record<string, unknown> = {};
+  // Null-prototype object so a field named like `__proto__` is kept as a key
+  // (the same object shape the visibility check reads).
+  const result: Record<string, unknown> = Object.create(null);
   // Answers to fields hidden by showIf are not sent (the server drops them too).
   const hidden = hiddenFieldNames();
 

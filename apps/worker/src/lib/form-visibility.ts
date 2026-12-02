@@ -4,10 +4,16 @@
  * A field with `showIf: { field: 'topic', in: ['AI活用'] }` is shown only when
  * the answer to the field named `topic` matches one of the `in` values.
  *
- * Answers are normalized by the referenced field's type before matching, so
- * the LIFF client, the partial save and the submit API agree:
+ * Scope: `showIf` is supported only on forms WITHOUT a submit webhook (the
+ * plain one-page LIFF form). A form that has both `showIf` and a webhook is
+ * "unsupported": `showIf` is ignored completely there (every field is shown,
+ * nothing is dropped, required works as before), and the API refuses to save
+ * that combination. Use `conditionsEnabled()` to decide; the LIFF client and
+ * the API both call it.
+ *
+ * Answers are normalized by the referenced field's type before matching:
  *   - checkbox: the answer must be an array; each element is stringified and
- *     trimmed, empty elements are dropped. Any remaining value in `in` matches.
+ *     trimmed, blank elements are dropped. Any remaining value in `in` matches.
  *   - any other type: the answer must be a string; it is trimmed.
  *   - an answer of the wrong shape, a missing key, '' (after trimming) and []
  *     are all "unanswered". Unanswered matches only when `in` contains ''.
@@ -19,10 +25,8 @@
  *     (the condition chains).
  *   - A broken definition fails open (the field is shown): `showIf` that is
  *     not `{ field: string; in: string[] }`, a `field` that does not exist in
- *     the form, or a self-reference / dependency cycle.
- *   - `x_username` (the X ID of the two-page X-Link form) is always shown: its
- *     own `showIf` is ignored, and a `showIf` that refers to it is ignored
- *     (the dependent field is shown).
+ *     the form, or a self-reference / dependency cycle. (The API refuses to
+ *     save these; this only matters for definitions written some other way.)
  *
  * This module is pure (no DOM) so the LIFF client and the API evaluate exactly
  * the same rule.
@@ -38,6 +42,7 @@ export interface VisibilityField {
   name?: unknown;
   type?: unknown;
   showIf?: unknown;
+  options?: unknown;
 }
 
 export interface FormVisibility {
@@ -50,8 +55,11 @@ export interface FormVisibility {
   hiddenNames: Set<string>;
 }
 
-/** Field that conditional display never hides nor branches on. */
-export const ALWAYS_VISIBLE_FIELD_NAME = 'x_username';
+/**
+ * Field names refused on forms that use showIf: they collide with object
+ * prototype keys, so a plain object and a JSON payload can disagree on them.
+ */
+export const RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 /** Returns the condition, or null when there is none or it is malformed. */
 export function parseShowIf(showIf: unknown): FormFieldShowIf | null {
@@ -71,15 +79,33 @@ function fieldName(field: unknown): string | null {
   return typeof name === 'string' ? name : null;
 }
 
+function hasOwn(answers: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(answers, key);
+}
+
 /** A `showIf` key that is present (null counts as absent). */
 function hasShowIfKey(field: unknown): boolean {
   const showIf = asObject(field)?.showIf;
   return showIf !== undefined && showIf !== null;
 }
 
+/** True when at least one field carries a `showIf` (even a malformed one; null counts as none). */
+export function formHasConditions(fields: readonly unknown[]): boolean {
+  return fields.some(hasShowIfKey);
+}
+
 /**
- * Normalizes an answer for condition matching, by the answered field's type.
- * Returns null for "unanswered" (missing, wrong shape, '' or []).
+ * Whether `showIf` takes effect on this form: it has at least one `showIf`
+ * and no submit webhook. When false, the form behaves exactly as a form
+ * without `showIf`.
+ */
+export function conditionsEnabled(fields: readonly unknown[], hasSubmitWebhook: boolean): boolean {
+  return !hasSubmitWebhook && formHasConditions(fields);
+}
+
+/**
+ * Normalizes an answer by the answered field's type.
+ * Returns null for "unanswered" (missing, wrong shape, blank or []).
  */
 export function normalizeAnswer(type: unknown, value: unknown): string | string[] | null {
   if (type === 'checkbox') {
@@ -119,13 +145,7 @@ export function evaluateFormVisibility(
   const conditions: Array<FormFieldShowIf | null> = [];
   const parents: number[] = [];
   for (let i = 0; i < count; i++) {
-    let condition = parseShowIf(asObject(fields[i])?.showIf);
-    if (
-      fieldName(fields[i]) === ALWAYS_VISIBLE_FIELD_NAME ||
-      condition?.field === ALWAYS_VISIBLE_FIELD_NAME
-    ) {
-      condition = null;
-    }
+    const condition = parseShowIf(asObject(fields[i])?.showIf);
     const parent = condition ? firstIndexByName.get(condition.field) : undefined;
     // Missing target field → treat as unconditional (fail open).
     conditions.push(parent === undefined ? null : condition);
@@ -160,9 +180,7 @@ export function evaluateFormVisibility(
   const matchesOwnCondition = (i: number): boolean => {
     const condition = conditions[i]!;
     const parentField = asObject(fields[parents[i]]);
-    const raw = Object.prototype.hasOwnProperty.call(answers, condition.field)
-      ? answers[condition.field]
-      : undefined;
+    const raw = hasOwn(answers, condition.field) ? answers[condition.field] : undefined;
     return answerMatches(normalizeAnswer(parentField?.type, raw), condition.in);
   };
   const memo = new Array<boolean | undefined>(count);
@@ -195,27 +213,64 @@ export function evaluateFormVisibility(
   return { visible, hiddenNames };
 }
 
-/** True when at least one field carries a `showIf` (even a malformed one; null counts as none). */
-export function formHasConditions(fields: readonly unknown[]): boolean {
-  return fields.some(hasShowIfKey);
+/**
+ * Submit-time shape check for forms where showIf is enabled. Every answer
+ * sent for a defined field must match its type: checkbox → array of strings,
+ * any other type → string. Unknown extra keys are not checked.
+ * Returns an error message, or null when every shape is acceptable.
+ */
+export function validateAnswerShapes(
+  fields: readonly unknown[],
+  answers: Record<string, unknown>,
+): string | null {
+  for (const field of fields) {
+    const name = fieldName(field);
+    if (name === null || !hasOwn(answers, name)) continue;
+    const value = answers[name];
+    if (asObject(field)!.type === 'checkbox') {
+      if (!Array.isArray(value) || !value.every((v) => typeof v === 'string')) {
+        return `${name}: expected an array of strings`;
+      }
+    } else if (typeof value !== 'string') {
+      return `${name}: expected a string`;
+    }
+  }
+  return null;
 }
 
 /**
- * Save-time check for forms that use `showIf` (POST / PUT /api/forms).
- * Returns an error message, or null when the fields are acceptable.
+ * Save-time check for POST / PUT /api/forms, on the form's state after the
+ * write. Returns an error message, or null when acceptable.
  * Fields without any `showIf` are not checked, so existing forms keep working.
  */
-export function validateFieldConditions(fields: unknown): string | null {
+export function validateFieldConditions(
+  fields: unknown,
+  options: { hasSubmitWebhook: boolean },
+): string | null {
   if (!Array.isArray(fields) || !formHasConditions(fields)) return null;
+
+  if (options.hasSubmitWebhook) {
+    return 'fields: showIf cannot be used on a form with a submit webhook (onSubmitWebhookUrl)';
+  }
 
   const names = new Set<string>();
   for (const field of fields) {
     const name = fieldName(field);
     if (name === null) continue;
+    if (RESERVED_FIELD_NAMES.has(name)) {
+      return `fields: field name "${name}" is reserved and cannot be used when showIf is used`;
+    }
     if (names.has(name)) {
       return `fields: duplicate field name "${name}" (names must be unique when showIf is used)`;
     }
     names.add(name);
+    const fieldOptions = asObject(field)!.options;
+    if (
+      Array.isArray(fieldOptions) &&
+      fieldOptions.some((o) => typeof o === 'string' && o.trim() === '')
+    ) {
+      return `fields: "${name}" has a blank option (blank answers count as unanswered when showIf is used)`;
+    }
   }
 
   const parentOf = new Map<string, string>();
@@ -233,25 +288,25 @@ export function validateFieldConditions(fields: unknown): string | null {
       return `fields: showIf on "${label}" refers to itself`;
     }
     const name = fieldName(field);
-    // Conditions on / to x_username are ignored at evaluation, so they cannot form a cycle.
-    if (
-      name !== null &&
-      name !== ALWAYS_VISIBLE_FIELD_NAME &&
-      condition.field !== ALWAYS_VISIBLE_FIELD_NAME
-    ) {
-      parentOf.set(name, condition.field);
-    }
+    if (name !== null) parentOf.set(name, condition.field);
   }
 
+  // Linear cycle check: every name is walked at most once overall.
+  // 1 = on the path being walked, 2 = known to reach no cycle.
+  const state = new Map<string, 1 | 2>();
   for (const start of parentOf.keys()) {
-    const seen = new Set<string>([start]);
-    let node = parentOf.get(start);
-    while (node !== undefined) {
-      if (node === start) return `fields: showIf conditions form a cycle at "${start}"`;
-      if (seen.has(node)) break; // a cycle not through start; reported from its own member
-      seen.add(node);
+    if (state.has(start)) continue;
+    const path: string[] = [];
+    let node: string | undefined = start;
+    while (node !== undefined && !state.has(node)) {
+      state.set(node, 1);
+      path.push(node);
       node = parentOf.get(node);
     }
+    if (node !== undefined && state.get(node) === 1) {
+      return `fields: showIf conditions form a cycle at "${node}"`;
+    }
+    for (const n of path) state.set(n, 2);
   }
   return null;
 }

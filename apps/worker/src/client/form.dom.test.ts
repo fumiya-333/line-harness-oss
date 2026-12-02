@@ -5,6 +5,7 @@
  * `liff` and `fetch` stubbed.
  */
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { evaluateFormVisibility } from '../lib/form-visibility.js';
 
 interface FetchCall {
   url: string;
@@ -210,35 +211,76 @@ describe('LIFF form conditional display (single page)', () => {
   });
 });
 
-describe('LIFF form conditional display (two-page X-Link form)', () => {
-  test('page 1 skips hidden required fields, leaves them out of the partial save, and x_username stays shown', async () => {
+describe('LIFF form conditional display: scope', () => {
+  test('without a webhook, x_username is an ordinary field that follows showIf', async () => {
     const { calls } = await mountForm(formDef([
       { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', 'プログラミング'] },
-      {
-        name: 'language',
-        label: '学びたい言語',
-        type: 'text',
-        required: true,
-        showIf: { field: 'topic', in: ['プログラミング'] },
-      },
-      // showIf on x_username is ignored: it must always be shown.
+      { name: 'x_username', label: 'X ID', type: 'text', required: true, showIf: { field: 'topic', in: ['プログラミング'] } },
+    ]));
+
+    // One-page layout (no webhook): no survey page.
+    expect(document.getElementById('survey-form')).toBeNull();
+    expect(wrapper('x_username').hidden).toBe(true);
+    chooseRadio('topic', 'プログラミング');
+    expect(wrapper('x_username').hidden).toBe(false);
+    typeInto('x_username', 'alice');
+    chooseRadio('topic', 'AI活用');
+    expect(wrapper('x_username').hidden).toBe(true);
+
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+    expect(submitCalls(calls)[0].body).toEqual({ data: { topic: 'AI活用' } });
+  });
+
+  test('with a webhook, showIf is ignored: every field is shown and required as before', async () => {
+    const { calls } = await mountForm(formDef([
+      { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', 'プログラミング'] },
+      { name: 'language', label: '学びたい言語', type: 'text', required: true, showIf: { field: 'topic', in: ['プログラミング'] } },
       { name: 'x_username', label: 'X ID', type: 'text', required: true, showIf: { field: 'topic', in: ['never'] } },
     ], { hasSubmitWebhook: true }));
 
+    // Two-page X-Link layout, every wrapper shown.
     expect(document.getElementById('survey-form')).not.toBeNull();
-    expect(wrapper('x_username').hidden).toBe(false);
+    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field[data-field-name]'));
+    expect(wrappers.map((w) => w.dataset.fieldName)).toEqual(['topic', 'language', 'x_username']);
+    expect(wrappers.every((w) => !w.hasAttribute('hidden'))).toBe(true);
 
-    chooseRadio('topic', 'プログラミング');
-    typeInto('language', 'Python');
     chooseRadio('topic', 'AI活用');
-    expect(wrapper('language').hidden).toBe(true);
+    expect(wrapper('language').hidden).toBe(false);
 
+    // language is still required on page 1 (no showIf effect).
+    submitForm('survey-form');
+    await Promise.resolve();
+    expect(document.querySelector('.form-error-msg')?.textContent).toBe('学びたい言語 は必須項目です');
+    expect(calls.filter((c) => c.url === '/api/forms/form-1/partial')).toHaveLength(0);
+
+    typeInto('language', 'Python');
     submitForm('survey-form');
     await vi.waitFor(() => expect(document.getElementById('form-page-2')!.hidden).toBe(false));
-
     const partial = calls.filter((c) => c.url === '/api/forms/form-1/partial');
     expect(partial).toHaveLength(1);
-    expect(partial[0].body).toEqual({ data: { topic: 'AI活用' } });
-    expect(wrapper('x_username').hidden).toBe(false);
+    expect(partial[0].body).toEqual({ data: { topic: 'AI活用', language: 'Python' } });
+  });
+
+  test('a field named __proto__ gives the same visibility on screen and in the submitted data', async () => {
+    const fields = [
+      { name: '__proto__', label: 'P', type: 'text' },
+      { name: 'dep', label: '依存', type: 'text', required: true, showIf: { field: '__proto__', in: ['A'] } },
+    ];
+    const { calls } = await mountForm(formDef(fields));
+
+    expect(wrapper('dep').hidden).toBe(true);
+    typeInto('__proto__', 'A');
+    expect(wrapper('dep').hidden).toBe(false);
+    typeInto('dep', 'shown');
+
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+    const sent = (submitCalls(calls)[0].body as { data: Record<string, unknown> }).data;
+    expect(Object.prototype.hasOwnProperty.call(sent, '__proto__')).toBe(true);
+    expect(sent.__proto__).toBe('A');
+    expect(sent.dep).toBe('shown');
+    // The server evaluates the parsed payload the same way: dep stays visible.
+    expect(evaluateFormVisibility(fields, sent).visible).toEqual([true, true]);
   });
 });

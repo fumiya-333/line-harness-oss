@@ -295,15 +295,47 @@ describe('submit with showIf', () => {
     expect(savedSubmission()).toEqual({ topic: 'プログラミング' });
   });
 
-  test('a branching answer of the wrong shape counts as unanswered', async () => {
+  test.each([
+    ['an array for a radio', { name: '山田太郎', topic: ['AI活用'], ai_tools: 'Claude' }, /topic: expected a string/],
+    ['a number for a text', { name: 5, topic: 'AI活用', ai_tools: 'Claude' }, /name: expected a string/],
+    ['null for a hidden field', { name: '山田太郎', topic: 'AI活用', ai_tools: 'Claude', language: null }, /language: expected a string/],
+  ])('rejects %s (answers must match their field type) with 400', async (_label, data, message) => {
     const { bindings } = env();
-    // topic is a radio: an array answer cannot select a branch.
-    const res = await submit(bindings, { name: '山田太郎', topic: ['AI活用'], ai_tools: 'Claude' });
-    expect(res.status).toBe(201);
-    expect(savedSubmission()).toEqual({ name: '山田太郎', topic: ['AI活用'] });
+    const res = await submit(bindings, data as Record<string, unknown>);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(message);
+    expect(mocks.createFormSubmission).not.toHaveBeenCalled();
   });
 
-  test('x_username is never hidden, and fields that branch on it are always shown', async () => {
+  test('a string for a checkbox is rejected with 400', async () => {
+    mocks.getFormById.mockResolvedValue({
+      ...baseForm,
+      fields: JSON.stringify([
+        { name: 'topic', label: '相談テーマ', type: 'radio', required: true },
+        { name: 'tools', label: 'ツール', type: 'checkbox', options: ['A'], showIf: { field: 'topic', in: ['AI活用'] } },
+      ]),
+    });
+    const { bindings } = env();
+    const res = await submit(bindings, { topic: 'AI活用', tools: 'A' });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/tools: expected an array of strings/);
+  });
+
+  test('a shown required text answered with only spaces is unanswered (400)', async () => {
+    const { bindings } = env();
+    const res = await submit(bindings, { name: '   ', topic: 'AI活用', ai_tools: 'Claude' });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('お名前 は必須項目です');
+  });
+
+  test('extra keys that are not fields are kept, as before', async () => {
+    const { bindings } = env();
+    const res = await submit(bindings, { name: '山田太郎', topic: 'AI活用', ai_tools: 'Claude', extra: 1 });
+    expect(res.status).toBe(201);
+    expect(savedSubmission()).toEqual({ name: '山田太郎', topic: 'AI活用', ai_tools: 'Claude', extra: 1 });
+  });
+
+  test('without a webhook, x_username is an ordinary field that follows showIf', async () => {
     mocks.getFormById.mockResolvedValue({
       ...baseForm,
       fields: JSON.stringify([
@@ -313,32 +345,28 @@ describe('submit with showIf', () => {
           label: 'X ID',
           type: 'text',
           required: true,
-          showIf: { field: 'topic', in: ['never'] },
-        },
-        {
-          name: 'note',
-          label: 'メモ',
-          type: 'text',
-          required: true,
-          showIf: { field: 'x_username', in: ['nobody'] },
+          showIf: { field: 'topic', in: ['プログラミング'] },
         },
       ]),
     });
-    const { bindings } = env();
+    const { bindings, bind } = env();
 
-    const missing = await submit(bindings, { topic: 'AI活用', note: 'n' });
+    // Hidden (topic=AI活用): not required, and a value sent anyway is dropped.
+    const res = await submit(bindings, { topic: 'AI活用', x_username: 'alice' });
+    expect(res.status).toBe(201);
+    expect(savedSubmission()).toEqual({ topic: 'AI活用' });
+    expect(metadataWrites(bind)).toEqual([{ existing: true, topic: 'AI活用' }]);
+
+    // Shown (topic=プログラミング): required.
+    const missing = await submit(bindings, { topic: 'プログラミング' });
     expect(missing.status).toBe(400);
     expect(((await missing.json()) as { error: string }).error).toBe('X ID は必須項目です');
-
-    const ok = await submit(bindings, { topic: 'AI活用', x_username: 'alice', note: 'n' });
-    expect(ok.status).toBe(201);
-    expect(savedSubmission()).toEqual({ topic: 'AI活用', x_username: 'alice', note: 'n' });
   });
 
-  test('answers to hidden fields never reach the submit webhook', async () => {
+  test('an existing form with both showIf and a webhook ignores showIf entirely (behaves as before)', async () => {
     mocks.getFormById.mockResolvedValue({
       ...baseForm,
-      on_submit_webhook_url: 'https://hook.example.test/check',
+      on_submit_webhook_url: 'https://hook.example.test/check?language={language}',
     });
     const webhookFetch = vi.fn<
       (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
@@ -349,21 +377,18 @@ describe('submit with showIf', () => {
     vi.stubGlobal('fetch', webhookFetch);
     const { bindings } = env();
 
-    const res = await submit(bindings, {
-      name: '山田太郎',
-      topic: 'プログラミング',
-      ai_tools: 'secret-should-be-dropped',
-      language: 'Python',
-    });
+    // Every required field is required, including the "hidden" branch.
+    const missing = await submit(bindings, { name: '山田太郎', topic: 'AI活用', ai_tools: 'Claude' });
+    expect(missing.status).toBe(400);
+    expect(((await missing.json()) as { error: string }).error).toBe('学びたい言語 は必須項目です');
 
-    expect(res.status).toBe(201);
-    const webhookCall = webhookFetch.mock.calls.find(([url]) => String(url) === 'https://hook.example.test/check');
-    expect(webhookCall).toBeDefined();
-    expect(JSON.parse(String(webhookCall![1]?.body))).toEqual({
-      name: '山田太郎',
-      topic: 'プログラミング',
-      language: 'Python',
-    });
+    // Nothing is dropped; the webhook URL template sees every answer.
+    const data = { name: '山田太郎', topic: 'AI活用', ai_tools: 'Claude', language: 'Python' };
+    const ok = await submit(bindings, data);
+    expect(ok.status).toBe(201);
+    expect(savedSubmission()).toEqual(data);
+    const webhookCall = webhookFetch.mock.calls.find(([url]) => String(url).startsWith('https://hook.example.test/'));
+    expect(String(webhookCall![0])).toBe('https://hook.example.test/check?language=Python');
   });
 
   test('the condition is evaluated on the submitted answers, including chains', async () => {
@@ -421,41 +446,27 @@ describe('submit with showIf', () => {
   });
 });
 
-describe('partial save with showIf', () => {
-  test('answers to fields hidden at the time of the partial save never reach friend metadata', async () => {
+describe('partial save (two-page X-Link forms only)', () => {
+  test('a form where showIf is enabled refuses partial saves with 400 and writes nothing', async () => {
     const { bindings, bind } = env();
-    const res = await partial(bindings, {
-      name: '山田太郎',
-      topic: 'AI活用',
-      ai_tools: 'Claude',
-      language: 'Python-hidden',
-    });
+    const res = await partial(bindings, { name: '山田太郎', topic: 'AI活用', language: 'Python' });
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/not supported for forms that use showIf/);
     expect(mocks.getFormById).toHaveBeenCalledWith(bindings.DB, 'form-1');
-    expect(metadataWrites(bind)).toEqual([{
-      existing: true,
-      name: '山田太郎',
-      topic: 'AI活用',
-      ai_tools: 'Claude',
-    }]);
-    // The friend id is the last bind argument of the UPDATE.
-    const update = bind.mock.calls.find((args) => args[2] === 'friend-real');
-    expect(update).toBeDefined();
+    expect(metadataWrites(bind)).toEqual([]);
   });
 
-  test('a field whose referenced answer is not in the partial data is dropped (decided at submit)', async () => {
+  test('a form with showIf and a webhook (showIf unsupported) merges the partial data as before', async () => {
+    mocks.getFormById.mockResolvedValue({
+      ...baseForm,
+      on_submit_webhook_url: 'https://hook.example.test/check',
+    });
     const { bindings, bind } = env();
-    const res = await partial(bindings, { name: '山田太郎', ai_tools: 'Claude', language: 'Python' });
-
+    const data = { name: '山田太郎', topic: 'AI活用', language: 'Python' };
+    const res = await partial(bindings, data);
     expect(res.status).toBe(200);
-    expect(metadataWrites(bind)).toEqual([{ existing: true, name: '山田太郎' }]);
-  });
-
-  test('whitespace around the branching answer is evaluated the same as on submit', async () => {
-    const { bindings, bind } = env();
-    await partial(bindings, { topic: '  AI活用 ', ai_tools: 'Claude', language: 'Python' });
-    expect(metadataWrites(bind)).toEqual([{ existing: true, topic: '  AI活用 ', ai_tools: 'Claude' }]);
+    expect(metadataWrites(bind)).toEqual([{ existing: true, ...data }]);
   });
 
   test('forms without showIf merge the partial data as before', async () => {
@@ -465,7 +476,8 @@ describe('partial save with showIf', () => {
     });
     const { bindings, bind } = env();
     const data = { name: '山田太郎', anything: 'kept' };
-    await partial(bindings, data);
+    const res = await partial(bindings, data);
+    expect(res.status).toBe(200);
     expect(metadataWrites(bind)).toEqual([{ existing: true, ...data }]);
   });
 
@@ -513,6 +525,14 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
         { name: 'b', label: 'b', type: 'text', showIf: { field: 'a', in: ['A'] } },
       ],
       /form a cycle/,
+    ],
+    [
+      'a reserved name (__proto__)',
+      [
+        { name: '__proto__', label: 'p', type: 'text' },
+        { name: 'x', label: 'x', type: 'text', showIf: { field: '__proto__', in: ['A'] } },
+      ],
+      /"__proto__" is reserved/,
     ],
   ];
 
@@ -570,6 +590,69 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
       body: JSON.stringify({ name: 'renamed' }),
     }, bindings);
     expect(renamed.status).toBe(200);
+  });
+
+  function put(bindings: Env['Bindings'], body: Record<string, unknown>) {
+    return app(true).request('/api/forms/form-1', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }, bindings);
+  }
+
+  test('POST rejects showIf together with a submit webhook', async () => {
+    const { bindings } = env();
+    const res = await app(true).request('/api/forms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'f',
+        fields: consultationFields,
+        onSubmitWebhookUrl: 'https://hook.example.test/check',
+      }),
+    }, bindings);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/cannot be used on a form with a submit webhook/);
+    expect(mocks.createForm).not.toHaveBeenCalled();
+  });
+
+  test('PUT judges the state after the update: values not sent keep their current value', async () => {
+    mocks.updateForm.mockImplementation(async (_db, _id, updates: Record<string, unknown>) => ({ ...baseForm, ...updates }));
+    const { bindings } = env();
+
+    // 1. Current form has showIf and no webhook → adding a webhook alone is refused.
+    const addWebhook = await put(bindings, { onSubmitWebhookUrl: 'https://hook.example.test/check' });
+    expect(addWebhook.status).toBe(400);
+    expect(((await addWebhook.json()) as { error: string }).error).toMatch(/submit webhook/);
+
+    // 2. Current form has a webhook and plain fields → adding showIf fields alone is refused.
+    mocks.getFormById.mockResolvedValue({
+      ...baseForm,
+      fields: JSON.stringify([{ name: 'name', label: 'お名前', type: 'text' }]),
+      on_submit_webhook_url: 'https://hook.example.test/check',
+    });
+    const addShowIf = await put(bindings, { fields: consultationFields });
+    expect(addShowIf.status).toBe(400);
+
+    // 3. Sending showIf fields while clearing the webhook in the same update is fine.
+    const both = await put(bindings, { fields: consultationFields, onSubmitWebhookUrl: null });
+    expect(both.status).toBe(200);
+
+    // 4. Removing the webhook from a form that has it is fine.
+    const clear = await put(bindings, { onSubmitWebhookUrl: null });
+    expect(clear.status).toBe(200);
+    expect(mocks.updateForm).toHaveBeenCalledTimes(2);
+  });
+
+  test('PUT that changes neither fields nor the webhook is not checked (an existing unsupported form can still be renamed)', async () => {
+    mocks.getFormById.mockResolvedValue({
+      ...baseForm,
+      on_submit_webhook_url: 'https://hook.example.test/check',
+    });
+    mocks.updateForm.mockImplementation(async () => ({ ...baseForm, name: 'renamed' }));
+    const { bindings } = env();
+    const res = await put(bindings, { name: 'renamed' });
+    expect(res.status).toBe(200);
   });
 });
 

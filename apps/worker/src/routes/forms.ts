@@ -28,8 +28,10 @@ import type {
 import type { Env } from '../index.js';
 import { awardActivityMileage } from '../services/activity-mileage.js';
 import {
+  conditionsEnabled,
   evaluateFormVisibility,
-  formHasConditions,
+  normalizeAnswer,
+  validateAnswerShapes,
   validateFieldConditions,
 } from '../lib/form-visibility.js';
 
@@ -247,7 +249,9 @@ forms.post('/api/forms', async (c) => {
     if (!body.name) {
       return c.json({ success: false, error: 'name is required' }, 400);
     }
-    const conditionError = validateFieldConditions(body.fields);
+    const conditionError = validateFieldConditions(body.fields, {
+      hasSubmitWebhook: Boolean(body.onSubmitWebhookUrl),
+    });
     if (conditionError) {
       return c.json({ success: false, error: conditionError }, 400);
     }
@@ -299,10 +303,28 @@ forms.put('/api/forms/:id', async (c) => {
       ogImageUrl?: string | null;
     }>();
 
-    if (body.fields !== undefined) {
-      const conditionError = validateFieldConditions(body.fields);
-      if (conditionError) {
-        return c.json({ success: false, error: conditionError }, 400);
+    // showIf checks run on the form as it will be after this update: values
+    // not sent keep their current value. Only when fields or the webhook
+    // change, so unrelated edits of an existing form are never blocked.
+    if (body.fields !== undefined || body.onSubmitWebhookUrl !== undefined) {
+      const current = await getFormById(c.env.DB, id);
+      if (current) {
+        let nextFields: unknown = body.fields;
+        if (nextFields === undefined) {
+          try {
+            nextFields = JSON.parse(current.fields || '[]');
+          } catch {
+            nextFields = [];
+          }
+        }
+        const nextWebhook =
+          body.onSubmitWebhookUrl !== undefined ? body.onSubmitWebhookUrl : current.on_submit_webhook_url;
+        const conditionError = validateFieldConditions(nextFields, {
+          hasSubmitWebhook: Boolean(nextWebhook),
+        });
+        if (conditionError) {
+          return c.json({ success: false, error: conditionError }, 400);
+        }
       }
     }
 
@@ -415,11 +437,10 @@ forms.post('/api/forms/:id/partial', async (c) => {
       return c.json({ success: false, error: 'Friend not found' }, 404);
     }
 
-    // Conditional display (showIf): drop answers to fields that are hidden
-    // given the answers in this partial save. A field whose referenced answer
-    // is not part of this request counts as unanswered (so it is dropped);
-    // the final submit carries every answer and decides for good.
-    const partialData: Record<string, unknown> = { ...body.data };
+    // Partial saves belong to the two-page X-Link form (webhook forms only).
+    // A form where showIf is enabled is a one-page form without a webhook, so
+    // a partial save for it is refused instead of merging answers whose
+    // visibility is not final yet.
     const form = await getFormById(c.env.DB, c.req.param('id'));
     if (form) {
       let fields: unknown = [];
@@ -428,16 +449,17 @@ forms.post('/api/forms/:id/partial', async (c) => {
       } catch {
         fields = [];
       }
-      if (Array.isArray(fields) && formHasConditions(fields)) {
-        for (const name of evaluateFormVisibility(fields, partialData).hiddenNames) {
-          delete partialData[name];
-        }
+      if (Array.isArray(fields) && conditionsEnabled(fields, Boolean(form.on_submit_webhook_url))) {
+        return c.json(
+          { success: false, error: 'Partial save is not supported for forms that use showIf' },
+          400,
+        );
       }
     }
 
     // Save survey data to friend metadata (merge with existing)
     const existingMeta = friend.metadata ? JSON.parse(friend.metadata) : {};
-    const merged = { ...existingMeta, ...partialData };
+    const merged = { ...existingMeta, ...body.data };
     await c.env.DB.prepare(
       'UPDATE friends SET metadata = ?, updated_at = ? WHERE id = ?',
     ).bind(JSON.stringify(merged), jstNow(), friend.id).run();
@@ -486,26 +508,40 @@ forms.post('/api/forms/:id/submit', async (c) => {
       showIf?: unknown;
     }>;
 
-    // Conditional display (showIf): evaluated against the submitted answers.
-    // Answers to fields whose condition is not met are dropped before anything
-    // reads submissionData (storage, webhook, metadata, reply), even if the
-    // client sent them. Forms without showIf hide nothing.
-    const visibility = evaluateFormVisibility(fields, submissionData);
-    for (const name of visibility.hiddenNames) {
-      delete submissionData[name];
+    // Conditional display (showIf) — only on forms without a webhook
+    // (conditionsEnabled). Elsewhere this block is skipped entirely and the
+    // form behaves exactly as before: nothing is dropped, every required
+    // field is required.
+    const showIfEnabled = conditionsEnabled(fields, Boolean(form.on_submit_webhook_url));
+    let visible: boolean[] | null = null;
+    if (showIfEnabled) {
+      // Every answer sent for a defined field must have its type's shape
+      // (checkbox: string[], others: string), hidden ones included.
+      const shapeError = validateAnswerShapes(fields, submissionData);
+      if (shapeError) {
+        return c.json({ success: false, error: `Invalid answer: ${shapeError}` }, 400);
+      }
+      // Evaluated against the submitted answers. Answers to fields whose
+      // condition is not met are dropped before anything reads
+      // submissionData (storage, metadata, reply), even if the client sent them.
+      const visibility = evaluateFormVisibility(fields, submissionData);
+      for (const name of visibility.hiddenNames) {
+        delete submissionData[name];
+      }
+      visible = visibility.visible;
     }
 
-    // Validate required fields (hidden fields are not required). On forms that
-    // use showIf, an empty checkbox array also counts as unanswered, matching
-    // the LIFF client; forms without showIf keep the original rule.
-    const strictCheckbox = formHasConditions(fields);
+    // Validate required fields. With showIf enabled, hidden fields are not
+    // required, and a blank string or an empty checkbox counts as unanswered
+    // (same as the LIFF client).
     for (const [index, field] of fields.entries()) {
-      if (!visibility.visible[index]) continue;
+      if (visible && !visible[index]) continue;
       if (field.required) {
         const val = submissionData[field.name];
-        const emptyCheckbox =
-          strictCheckbox && field.type === 'checkbox' && Array.isArray(val) && val.length === 0;
-        if (val === undefined || val === null || val === '' || emptyCheckbox) {
+        const unanswered = showIfEnabled
+          ? normalizeAnswer(field.type, val) === null
+          : val === undefined || val === null || val === '';
+        if (unanswered) {
           return c.json(
             { success: false, error: `${field.label} は必須項目です` },
             400,

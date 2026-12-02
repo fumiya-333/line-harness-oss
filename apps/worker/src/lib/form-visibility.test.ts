@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'vitest';
 import {
+  conditionsEnabled,
   evaluateFormVisibility,
   formHasConditions,
   normalizeAnswer,
   parseShowIf,
+  validateAnswerShapes,
   validateFieldConditions,
   wrapFormFieldHtml,
 } from './form-visibility.js';
@@ -168,7 +170,7 @@ describe('evaluateFormVisibility', () => {
   });
 });
 
-describe('answer normalization (same rule for client, partial and submit)', () => {
+describe('answer normalization (same rule for client and submit)', () => {
   test('normalizeAnswer: strings are trimmed, checkbox arrays are stringified and trimmed', () => {
     expect(normalizeAnswer('radio', '  AI活用 ')).toBe('AI活用');
     expect(normalizeAnswer('text', '   ')).toBeNull();
@@ -227,24 +229,26 @@ describe('answer normalization (same rule for client, partial and submit)', () =
   });
 });
 
-describe('x_username (two-page X-Link form) is never hidden nor branched on', () => {
-  test('a showIf on x_username is ignored', () => {
-    const fields = [
-      { name: 'topic', type: 'radio' },
-      { name: 'x_username', type: 'text', showIf: { field: 'topic', in: ['X'] } },
-    ];
-    const result = evaluateFormVisibility(fields, { topic: 'other' });
-    expect(result.visible).toEqual([true, true]);
-    expect(result.hiddenNames.size).toBe(0);
+describe('scope: showIf only on forms without a submit webhook', () => {
+  test('conditionsEnabled is true only with showIf and no webhook', () => {
+    expect(conditionsEnabled(consultationFields, false)).toBe(true);
+    expect(conditionsEnabled(consultationFields, true)).toBe(false);
+    expect(conditionsEnabled([{ name: 'a', type: 'text' }], false)).toBe(false);
+    expect(conditionsEnabled([{ name: 'a', type: 'text', showIf: null }], false)).toBe(false);
   });
 
-  test('a field whose showIf refers to x_username is always shown', () => {
+  test('x_username is an ordinary field: it follows showIf and can be branched on', () => {
     const fields = [
-      { name: 'x_username', type: 'text' },
-      { name: 'note', type: 'text', required: true, showIf: { field: 'x_username', in: ['alice'] } },
+      { name: 'topic', type: 'radio' },
+      { name: 'x_username', type: 'text', showIf: { field: 'topic', in: ['プログラミング'] } },
+      { name: 'note', type: 'text', showIf: { field: 'x_username', in: ['alice'] } },
     ];
-    expect(evaluateFormVisibility(fields, { x_username: 'bob' }).visible).toEqual([true, true]);
-    expect(evaluateFormVisibility(fields, {}).visible).toEqual([true, true]);
+    expect(evaluateFormVisibility(fields, { topic: 'AI活用', x_username: 'alice' }).visible)
+      .toEqual([true, false, false]);
+    expect(evaluateFormVisibility(fields, { topic: 'プログラミング', x_username: 'bob' }).visible)
+      .toEqual([true, true, false]);
+    expect(evaluateFormVisibility(fields, { topic: 'プログラミング', x_username: 'alice' }).visible)
+      .toEqual([true, true, true]);
   });
 });
 
@@ -268,21 +272,50 @@ describe('long chains', () => {
     expect(result.visible.slice(0, last).some(Boolean)).toBe(false);
     expect(result.hiddenNames.size).toBe(n - 1);
   });
+
+  test('the save-time check of a 10,000-field straight chain is linear (fast)', () => {
+    const n = 10_000;
+    const chain = (reverse: boolean) =>
+      Array.from({ length: n }, (_, i) => {
+        const parent = reverse ? i + 1 : i - 1;
+        return parent < 0 || parent >= n
+          ? { name: `f${i}`, type: 'text' }
+          : { name: `f${i}`, type: 'text', showIf: { field: `f${parent}`, in: ['y'] } };
+      });
+    const started = performance.now();
+    expect(validateFieldConditions(chain(false), { hasSubmitWebhook: false })).toBeNull();
+    expect(validateFieldConditions(chain(true), { hasSubmitWebhook: false })).toBeNull();
+    // The quadratic version took seconds on 10,000 fields.
+    expect(performance.now() - started).toBeLessThan(500);
+
+    const looped = chain(false);
+    looped[0] = { name: 'f0', type: 'text', showIf: { field: `f${n - 1}`, in: ['y'] } };
+    expect(validateFieldConditions(looped, { hasSubmitWebhook: false })).toMatch(/form a cycle/);
+  });
 });
 
 describe('validateFieldConditions (save-time check)', () => {
+  const noWebhook = { hasSubmitWebhook: false };
+
   test('fields without any showIf are not checked (existing forms keep working)', () => {
-    expect(validateFieldConditions([
+    const dup = [
       { name: 'a', type: 'text' },
       { name: 'a', type: 'text' }, // duplicate, but no showIf in the form
-    ])).toBeNull();
-    expect(validateFieldConditions(undefined)).toBeNull();
-    expect(validateFieldConditions('not-an-array')).toBeNull();
-    expect(validateFieldConditions([{ name: 'a', showIf: null }])).toBeNull();
+    ];
+    expect(validateFieldConditions(dup, noWebhook)).toBeNull();
+    expect(validateFieldConditions(dup, { hasSubmitWebhook: true })).toBeNull();
+    expect(validateFieldConditions(undefined, noWebhook)).toBeNull();
+    expect(validateFieldConditions('not-an-array', noWebhook)).toBeNull();
+    expect(validateFieldConditions([{ name: 'a', showIf: null }], { hasSubmitWebhook: true })).toBeNull();
   });
 
-  test('accepts a well-formed conditional form', () => {
-    expect(validateFieldConditions(consultationFields)).toBeNull();
+  test('accepts a well-formed conditional form without a webhook', () => {
+    expect(validateFieldConditions(consultationFields, noWebhook)).toBeNull();
+  });
+
+  test('rejects showIf together with a submit webhook', () => {
+    expect(validateFieldConditions(consultationFields, { hasSubmitWebhook: true }))
+      .toMatch(/cannot be used on a form with a submit webhook/);
   });
 
   test.each([
@@ -295,6 +328,10 @@ describe('validateFieldConditions (save-time check)', () => {
       ],
       /duplicate field name "note"/,
     ],
+    ['__proto__ name', [{ name: 'a' }, { name: '__proto__', showIf: { field: 'a', in: ['x'] } }], /"__proto__" is reserved/],
+    ['constructor name', [{ name: 'constructor' }, { name: 'b', showIf: { field: 'constructor', in: ['x'] } }], /"constructor" is reserved/],
+    ['prototype name', [{ name: 'prototype' }, { name: 'b', showIf: { field: 'a', in: ['x'] } }], /"prototype" is reserved/],
+    ['blank option', [{ name: 'a', type: 'checkbox', options: ['A', ' '] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /"a" has a blank option/],
     ['field not a string', [{ name: 'a' }, { name: 'b', showIf: { field: 1, in: ['x'] } }], /invalid showIf on "b"/],
     ['in not an array', [{ name: 'a' }, { name: 'b', showIf: { field: 'a', in: 'x' } }], /invalid showIf on "b"/],
     ['in with non-strings', [{ name: 'a' }, { name: 'b', showIf: { field: 'a', in: [1] } }], /invalid showIf on "b"/],
@@ -311,17 +348,33 @@ describe('validateFieldConditions (save-time check)', () => {
       /form a cycle/,
     ],
   ])('rejects %s', (_label, fields, message) => {
-    expect(validateFieldConditions(fields)).toMatch(message);
-  });
-
-  test('conditions on / to x_username are allowed (ignored at evaluation)', () => {
-    expect(validateFieldConditions([
-      { name: 'topic', type: 'radio' },
-      { name: 'x_username', type: 'text', showIf: { field: 'topic', in: ['X'] } },
-      { name: 'note', type: 'text', showIf: { field: 'x_username', in: ['alice'] } },
-    ])).toBeNull();
+    expect(validateFieldConditions(fields, noWebhook)).toMatch(message);
   });
 });
+
+describe('validateAnswerShapes (submit-time check on showIf forms)', () => {
+  const fields = [
+    { name: 'topic', type: 'radio' },
+    { name: 'tags', type: 'checkbox' },
+    { name: 'memo', type: 'textarea' },
+  ];
+
+  test('accepts strings for non-checkbox fields and string arrays for checkbox; ignores unknown keys and missing ones', () => {
+    expect(validateAnswerShapes(fields, { topic: 'A', tags: ['x', ''], memo: '', extra: 123 })).toBeNull();
+    expect(validateAnswerShapes(fields, {})).toBeNull();
+  });
+
+  test.each([
+    ['array for radio', { topic: ['A'] }, /topic: expected a string/],
+    ['null for text', { memo: null }, /memo: expected a string/],
+    ['number for text', { memo: 5 }, /memo: expected a string/],
+    ['string for checkbox', { tags: 'x' }, /tags: expected an array of strings/],
+    ['non-strings in checkbox', { tags: ['x', 1] }, /tags: expected an array of strings/],
+  ])('rejects %s', (_label, answers, message) => {
+    expect(validateAnswerShapes(fields, answers as Record<string, unknown>)).toMatch(message);
+  });
+});
+
 
 describe('wrapFormFieldHtml', () => {
   test('wraps a field with data-field-name and no hidden attribute when shown', () => {
