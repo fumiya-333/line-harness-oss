@@ -4,17 +4,21 @@
  * A field with `showIf: { field: 'topic', in: ['AI活用'] }` is shown only when
  * the answer to the field named `topic` matches one of the `in` values.
  *
- * Scope: `showIf` is supported only on forms WITHOUT a submit webhook (the
- * plain one-page LIFF form). A form that has both `showIf` and a webhook is
- * "unsupported": `showIf` is ignored completely there (every field is shown,
- * nothing is dropped, required works as before), and the API refuses to save
- * that combination. Use `conditionsEnabled()` to decide; the LIFF client and
- * the API both call it.
+ * Scope: `showIf` takes effect only on a plain one-page LIFF form. Whether it
+ * does is decided by the SERVER at run time from the form's current state
+ * (`conditionsEnabled()`): the fields have a `showIf`, there is no submit
+ * webhook, and no webinar CTA links to the form. The public form GET returns
+ * that decision as `showIfEnabled`, and the LIFF client only follows the flag.
+ * When it is false, `showIf` is ignored completely (every field is shown,
+ * nothing is dropped, required works as before). Save-time checks that refuse
+ * these combinations are only an early warning; the run-time decision rules.
  *
  * Answers are normalized by the referenced field's type before matching:
  *   - checkbox: the answer must be an array; each element is stringified and
  *     trimmed, blank elements are dropped. Any remaining value in `in` matches.
  *   - any other type: the answer must be a string; it is trimmed.
+ *   - line breaks are unified (CRLF / CR → LF) in answers, `in` and options,
+ *     because HTML turns a CR in an attribute value into LF.
  *   - an answer of the wrong shape, a missing key, '' (after trimming) and []
  *     are all "unanswered". Unanswered matches only when `in` contains ''.
  *   - `in` values are trimmed the same way.
@@ -105,12 +109,21 @@ export function storedFieldsHaveConditions(fieldsJson: string | null | undefined
 }
 
 /**
- * Whether `showIf` takes effect on this form: it has at least one `showIf`
- * and no submit webhook. When false, the form behaves exactly as a form
- * without `showIf`.
+ * Whether `showIf` takes effect on this form, from the form's state right
+ * now: it has at least one `showIf`, no submit webhook and no webinar CTA.
+ * When false, the form behaves exactly as a form without `showIf`.
+ * Only the server calls this; the LIFF client reads the result as a flag.
  */
-export function conditionsEnabled(fields: readonly unknown[], hasSubmitWebhook: boolean): boolean {
-  return !hasSubmitWebhook && formHasConditions(fields);
+export function conditionsEnabled(
+  fields: readonly unknown[],
+  state: { hasSubmitWebhook: boolean; usedByWebinar: boolean },
+): boolean {
+  return !state.hasSubmitWebhook && !state.usedByWebinar && formHasConditions(fields);
+}
+
+/** Unifies line breaks (CRLF / CR → LF), as HTML does for attribute values. */
+export function normalizeNewlines(value: string): string {
+  return value.replace(/\r\n?/g, '\n');
 }
 
 /**
@@ -122,17 +135,17 @@ export function normalizeAnswer(type: unknown, value: unknown): string | string[
     if (!Array.isArray(value)) return null;
     const values = value
       .filter((v) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')
-      .map((v) => String(v).trim())
+      .map((v) => normalizeNewlines(String(v)).trim())
       .filter((v) => v !== '');
     return values.length > 0 ? values : null;
   }
   if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
+  const trimmed = normalizeNewlines(value).trim();
   return trimmed === '' ? null : trimmed;
 }
 
 function answerMatches(answer: string | string[] | null, values: readonly string[]): boolean {
-  const accepted = values.map((v) => v.trim());
+  const accepted = values.map((v) => normalizeNewlines(v).trim());
   if (answer === null) return accepted.includes('');
   if (Array.isArray(answer)) return answer.some((v) => accepted.includes(v));
   return accepted.includes(answer);
@@ -253,6 +266,45 @@ export function validateAnswerShapes(
  * write. Returns an error message, or null when acceptable.
  * Fields without any `showIf` are not checked, so existing forms keep working.
  */
+// Control characters other than LF (U+000A). HTML rewrites CR, so options and
+// `in` values may only use LF line breaks on forms that use showIf.
+// eslint-disable-next-line no-control-regex
+const CONTROL_EXCEPT_LF = /[\u0000-\u0009\u000B-\u001F\u007F]/;
+
+/**
+ * Submit-time option check for forms where showIf is enabled (run after
+ * validateAnswerShapes). A non-empty radio / select answer and every checkbox
+ * element must be one of the field's options (line breaks unified). ''
+ * (radio / select unanswered) and [] are allowed as before.
+ * Returns an error message, or null when every answer is an option.
+ */
+export function validateAnswerOptions(
+  fields: readonly unknown[],
+  answers: Record<string, unknown>,
+): string | null {
+  for (const field of fields) {
+    const name = fieldName(field);
+    if (name === null || !hasOwn(answers, name)) continue;
+    const def = asObject(field)!;
+    if (def.type !== 'radio' && def.type !== 'select' && def.type !== 'checkbox') continue;
+    const options = new Set(
+      (Array.isArray(def.options) ? def.options : [])
+        .filter((o): o is string => typeof o === 'string')
+        .map(normalizeNewlines),
+    );
+    const value = answers[name];
+    const chosen = def.type === 'checkbox'
+      ? (Array.isArray(value) ? value : [])
+      : (value === '' ? [] : [value]);
+    for (const v of chosen) {
+      if (typeof v !== 'string' || !options.has(normalizeNewlines(v))) {
+        return `${name}: ${JSON.stringify(v)} is not one of the options`;
+      }
+    }
+  }
+  return null;
+}
+
 export function validateFieldConditions(
   fields: unknown,
   options: { hasSubmitWebhook: boolean },
@@ -285,6 +337,12 @@ export function validateFieldConditions(
     ) {
       return `fields: "${name}" has a blank option (blank answers count as unanswered when showIf is used)`;
     }
+    if (
+      Array.isArray(fieldOptions) &&
+      fieldOptions.some((o) => typeof o === 'string' && CONTROL_EXCEPT_LF.test(o))
+    ) {
+      return `fields: an option of "${name}" contains a control character (only LF line breaks are allowed)`;
+    }
   }
 
   const parentOf = new Map<string, string>();
@@ -300,6 +358,9 @@ export function validateFieldConditions(
     }
     if (condition.field === label) {
       return `fields: showIf on "${label}" refers to itself`;
+    }
+    if (condition.in.some((v) => CONTROL_EXCEPT_LF.test(v))) {
+      return `fields: a showIf.in value on "${label}" contains a control character (only LF line breaks are allowed)`;
     }
     const name = fieldName(field);
     if (name !== null) parentOf.set(name, condition.field);

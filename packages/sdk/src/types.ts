@@ -394,7 +394,8 @@ export interface FormField {
    * Show this field only when the answer to field `field` is one of `in`
    * (for checkbox answers: when any checked value is in `in`). Hidden fields
    * are not required and their answers are dropped on submit.
-   * Only for forms without onSubmitWebhookUrl (the API rejects the combination).
+   * Takes effect only on forms without onSubmitWebhookUrl and without a webinar CTA
+   * (decided by the server at run time; the public GET returns showIfEnabled).
    */
   showIf?: { field: string; in: string[] }
 }

@@ -12,7 +12,6 @@
 
 import {
   evaluateFormVisibility,
-  conditionsEnabled,
   wrapFormFieldHtml,
   type FormFieldShowIf,
 } from '../lib/form-visibility.js';
@@ -55,6 +54,8 @@ interface FormDef {
   onSubmitMessageContent?: string | null;
   onSubmitWebhookFailMessage?: string | null;
   consultationWebinarSlug?: string | null;
+  /** Server's run-time decision whether showIf takes effect (absent on old servers). */
+  showIfEnabled?: boolean;
 }
 
 interface ConsultationSlot {
@@ -283,11 +284,12 @@ function readFieldAnswer(field: FormField): string | string[] {
 }
 
 /**
- * showIf applies only to forms without a submit webhook (one-page forms).
- * On other forms it is ignored entirely, exactly as on the server.
+ * Whether showIf takes effect on this form. The server decides (fields have
+ * showIf, no submit webhook, no webinar CTA) and sends `showIfEnabled`; the
+ * screen never decides by itself. Without the flag every field is shown.
  */
 function showIfEnabled(formDef: FormDef): boolean {
-  return conditionsEnabled(formDef.fields, formDef.hasSubmitWebhook);
+  return formDef.showIfEnabled === true;
 }
 
 /** Names of fields currently hidden by `showIf`, evaluated against the live answers. */

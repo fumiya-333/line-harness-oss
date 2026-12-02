@@ -1,20 +1,32 @@
 /**
- * showIf × webhook invariant under concurrent PUTs, on the real schema
- * (bootstrap.sql in SQLite through the D1 test adapter, real @line-crm/db).
+ * showIf run-time decision on the real schema (bootstrap.sql in SQLite through
+ * the D1 test adapter, real @line-crm/db, real forms / webinars routes).
  *
- * The race (DA round 3, M1): two admins update the same form at once. A adds
- * showIf fields, B adds a submit webhook. Each request alone is valid, but if
- * both read the original row before either writes, the result would combine
- * showIf and a webhook. The PUT now writes with an optimistic lock, so the
- * one that read a stale row gets 409 and nothing is combined.
+ * Save-time checks refuse showIf together with a webhook or a webinar CTA,
+ * but they are not atomic: a webinar CTA can be linked at the same moment
+ * showIf is added. The source of truth is therefore the run-time decision
+ * (showIfEnabled: showIf present, no webhook, no webinar CTA), taken from the
+ * DB state at GET / submit time. When the combination slips through, showIf
+ * just turns off and the form behaves exactly as before.
+ *
+ * PUT /api/forms/:id is the unconditional update of 9c089f1 again (no 409).
  */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { Env } from '../index.js';
 import { sqliteD1 } from '../test-support/sqlite-d1.js';
+
+vi.mock('../services/liff-auth.js', () => ({
+  verifyCallerLineUserId: vi.fn(async () => 'U-real'),
+}));
+vi.mock('../services/local-line-proxy.js', () => ({
+  dispatchLineProxyLocally: vi.fn(async () => new Response(null, { status: 200 })),
+}));
+
 import { forms } from './forms.js';
+import { webinarRoutes } from './webinars.js';
 
 const schema = readFileSync(
   fileURLToPath(new URL('../../../../packages/db/bootstrap.sql', import.meta.url).href),
@@ -22,26 +34,32 @@ const schema = readFileSync(
 );
 
 const plainFields = [
-  { name: 'topic', label: '相談テーマ', type: 'radio', options: ['AI活用', 'プログラミング'] },
-  { name: 'language', label: '学びたい言語', type: 'text' },
+  { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', 'プログラミング'] },
+  { name: 'language', label: '学びたい言語', type: 'text', required: true },
 ];
 const showIfFields = [
   plainFields[0],
   { ...plainFields[1], showIf: { field: 'topic', in: ['プログラミング'] } },
 ];
-const WEBHOOK = 'https://hook.example.test/check';
 
-function setup() {
+function setup(initialFields: unknown[] = plainFields) {
   const { db, sqlite } = sqliteD1();
   sqlite.exec(schema);
   sqlite.prepare(
-    `INSERT INTO forms (id, name, fields, created_at, updated_at)
-     VALUES ('form-1', '個別相談フォーム', ?, '2026-01-01T00:00:00.000+09:00', '2026-01-01T00:00:00.000+09:00')`,
-  ).run(JSON.stringify(plainFields));
+    `INSERT INTO forms (id, name, fields, save_to_metadata, created_at, updated_at)
+     VALUES ('form-1', '個別相談フォーム', ?, 0, '2026-01-01T00:00:00.000+09:00', '2026-01-01T00:00:00.000+09:00')`,
+  ).run(JSON.stringify(initialFields));
+  sqlite.prepare(
+    `INSERT INTO webinars (id, title, slug, created_at, updated_at)
+     VALUES ('w1', 'ウェビナー', 'w1', 'now', 'now')`,
+  ).run();
+  sqlite.prepare(
+    `INSERT INTO friends (id, line_user_id, display_name) VALUES ('friend-1', 'U-real', 'Real User')`,
+  ).run();
 
-  // A D1 wrapper that runs `interleave` right after the FIRST read of the
-  // form row, i.e. after the request under test has read (and validated) the
-  // row but before it writes.
+  // D1 wrapper: runs `interleave` right after the FIRST read of the form row,
+  // i.e. after the request under test has read (and checked) the form but
+  // before it writes.
   let interleave: (() => Promise<void>) | null = null;
   const wrapStatement = (stmt: D1PreparedStatement): D1PreparedStatement => ({
     ...stmt,
@@ -64,96 +82,125 @@ function setup() {
       const stmt = db.prepare(sql);
       return /FROM forms WHERE id = \?/.test(sql) ? wrapStatement(stmt) : stmt;
     },
+    // The test adapter has no batch(); run the statements in order.
+    batch: async (stmts: D1PreparedStatement[]) => {
+      const results = [];
+      for (const stmt of stmts) results.push(await stmt.run());
+      return results;
+    },
   } as unknown as D1Database;
 
   const app = new Hono<Env>();
   app.route('/', forms);
-  const bindings = { DB: wrapped } as Env['Bindings'];
-  const put = (body: Record<string, unknown>) =>
-    app.request('/api/forms/form-1', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+  app.route('/', webinarRoutes);
+  const bindings = {
+    DB: wrapped,
+    LINE_CHANNEL_ACCESS_TOKEN: 'line-token',
+    WORKER_URL: 'https://worker.example.test',
+  } as Env['Bindings'];
+  const json = (method: string, path: string, body?: unknown) =>
+    app.request(path, {
+      method,
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     }, bindings);
-  const row = () =>
-    sqlite.prepare('SELECT fields, on_submit_webhook_url FROM forms WHERE id = ?').get('form-1') as {
-      fields: string;
-      on_submit_webhook_url: string | null;
-    };
+  const putForm = (body: Record<string, unknown>) => json('PUT', '/api/forms/form-1', body);
+  const linkCta = () =>
+    json('PUT', '/api/webinars/w1/ctas', {
+      ctas: [{ atSeconds: 60, kind: 'form', title: '個別相談', buttonLabel: '申し込む', formId: 'form-1' }],
+    });
+  const publicFlag = async () =>
+    ((await (await json('GET', '/api/forms/form-1')).json()) as { data: { showIfEnabled: boolean } }).data
+      .showIfEnabled;
+  const submit = (data: Record<string, unknown>) => json('POST', '/api/forms/form-1/submit', { data });
+  const savedData = () =>
+    (sqlite.prepare('SELECT data FROM form_submissions ORDER BY created_at').all() as Array<{ data: string }>)
+      .map((r) => JSON.parse(r.data) as Record<string, unknown>);
   const setInterleave = (fn: () => Promise<void>) => { interleave = fn; };
-  return { sqlite, put, row, setInterleave };
+  // webinar_ctas has no FK to a real webinar row in this fixture otherwise.
+  sqlite.exec('PRAGMA foreign_keys = OFF');
+  return { sqlite, putForm, linkCta, publicFlag, submit, savedData, setInterleave };
 }
 
-describe('concurrent PUT /api/forms/:id keeps showIf and a webhook apart', () => {
-  test('B (webhook) read the old row; A (showIf fields) wrote in between → B gets 409, nothing combined', async () => {
-    const { put, row, setInterleave } = setup();
-    let aStatus = 0;
-    setInterleave(async () => {
-      aStatus = (await put({ fields: showIfFields })).status;
-    });
-
-    const b = await put({ onSubmitWebhookUrl: WEBHOOK });
-
-    expect(aStatus).toBe(200);
-    expect(b.status).toBe(409);
-    expect(row()).toEqual({ fields: JSON.stringify(showIfFields), on_submit_webhook_url: null });
-  });
-
-  test('A (showIf fields) read the old row; B (webhook) wrote in between → A gets 409, nothing combined', async () => {
-    const { put, row, setInterleave } = setup();
-    let bStatus = 0;
-    setInterleave(async () => {
-      bStatus = (await put({ onSubmitWebhookUrl: WEBHOOK })).status;
-    });
-
-    const a = await put({ fields: showIfFields });
-
-    expect(bStatus).toBe(200);
-    expect(a.status).toBe(409);
-    expect(row()).toEqual({ fields: JSON.stringify(plainFields), on_submit_webhook_url: WEBHOOK });
-  });
-
-  test('one after the other, the second request is validated against the new row (400)', async () => {
-    const { put, row } = setup();
-    expect((await put({ fields: showIfFields })).status).toBe(200);
-    const second = await put({ onSubmitWebhookUrl: WEBHOOK });
-    expect(second.status).toBe(400);
-    expect(row()).toEqual({ fields: JSON.stringify(showIfFields), on_submit_webhook_url: null });
-  });
-
-  test('an unrelated concurrent update (rename) also makes the stale request 409', async () => {
-    const { put, sqlite, setInterleave } = setup();
+describe('PUT /api/forms/:id is the unconditional update of 9c089f1 again', () => {
+  test('concurrent unrelated updates both succeed (no 409), last write wins as in 9c089f1', async () => {
+    const { putForm, sqlite, setInterleave } = setup();
     let renameStatus = 0;
+    // The rename lands after the other request's updateForm() read the row.
     setInterleave(async () => {
-      renameStatus = (await put({ name: 'renamed' })).status;
+      renameStatus = (await putForm({ name: 'renamed' })).status;
     });
-    const stale = await put({ description: 'stale write' });
+    const other = await putForm({ description: 'from the other admin' });
+
     expect(renameStatus).toBe(200);
-    expect(stale.status).toBe(409);
+    expect(other.status).toBe(200);
+    // updateForm() of 9c089f1 rewrites every column from the row it read, so
+    // the later writer's view wins (unchanged behaviour; no conflict error).
     expect(sqlite.prepare('SELECT name, description FROM forms WHERE id = ?').get('form-1'))
-      .toEqual({ name: 'renamed', description: null });
-  });
-
-  test('a form used by a webinar CTA cannot get showIf (real webinar_ctas lookup)', async () => {
-    const { put, sqlite, row } = setup();
-    sqlite.exec('PRAGMA foreign_keys = OFF');
-    sqlite.prepare(
-      `INSERT INTO webinar_ctas (id, webinar_id, at_seconds, kind, title, button_label, form_id, created_at, updated_at)
-       VALUES ('cta-1', 'webinar-1', 60, 'form', '個別相談', '申し込む', 'form-1', 'now', 'now')`,
-    ).run();
-
-    const res = await put({ fields: showIfFields });
-    expect(res.status).toBe(400);
-    expect(((await res.json()) as { error: string }).error).toMatch(/webinar CTA/);
-    expect(row().fields).toBe(JSON.stringify(plainFields));
-
-    // Fields without showIf are still accepted for that form.
-    expect((await put({ fields: plainFields })).status).toBe(200);
+      .toEqual({ name: '個別相談フォーム', description: 'from the other admin' });
   });
 
   test('PUT on a missing form is 404', async () => {
-    const { sqlite, put } = setup();
+    const { sqlite, putForm } = setup();
     sqlite.prepare('DELETE FROM forms').run();
-    expect((await put({ name: 'x' })).status).toBe(404);
+    const res = await putForm({ name: 'x' });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ success: false, error: 'Form not found' });
+  });
+});
+
+describe('the run-time decision turns showIf off when a webinar CTA slips through', () => {
+  test('CTA linking and the showIf edit race; both pass their checks, and showIf turns off', async () => {
+    const { linkCta, putForm, publicFlag, submit, savedData, setInterleave } = setup();
+
+    // The webinar route reads the form (still without showIf) and passes its
+    // check; before it writes, the form gets showIf (no CTA yet → passes too).
+    let putStatus = 0;
+    setInterleave(async () => {
+      putStatus = (await putForm({ fields: showIfFields })).status;
+    });
+    const cta = await linkCta();
+    expect(putStatus).toBe(200);
+    expect(cta.status).toBe(200); // the combination exists now
+
+    // Run time: showIf does not take effect.
+    expect(await publicFlag()).toBe(false);
+    // Every required field is required again (the hidden branch included)…
+    const missing = await submit({ topic: 'AI活用' });
+    expect(missing.status).toBe(400);
+    expect(((await missing.json()) as { error: string }).error).toBe('学びたい言語 は必須項目です');
+    // …and nothing is dropped.
+    const ok = await submit({ topic: 'AI活用', language: 'Python' });
+    expect(ok.status).toBe(201);
+    expect(savedData()).toEqual([{ topic: 'AI活用', language: 'Python' }]);
+  });
+
+  test('without a CTA, the same form uses showIf; adding a CTA later turns it off', async () => {
+    const { linkCta, sqlite, publicFlag, submit, savedData } = setup(showIfFields);
+
+    expect(await publicFlag()).toBe(true);
+    const branchHidden = await submit({ topic: 'AI活用', language: 'dropped' });
+    expect(branchHidden.status).toBe(201);
+    expect(savedData()).toEqual([{ topic: 'AI活用' }]);
+
+    // The save-time check refuses linking a showIf form…
+    const refused = await linkCta();
+    expect(refused.status).toBe(400);
+    // …but if the link exists anyway (written some other way), run time wins.
+    sqlite.prepare(
+      `INSERT INTO webinar_ctas (id, webinar_id, at_seconds, kind, title, button_label, form_id, created_at, updated_at)
+       VALUES ('cta-1', 'w1', 60, 'form', '個別相談', '申し込む', 'form-1', 'now', 'now')`,
+    ).run();
+    expect(await publicFlag()).toBe(false);
+    expect((await submit({ topic: 'AI活用' })).status).toBe(400);
+  });
+
+  test('a webhook set directly on a showIf form also turns showIf off at run time', async () => {
+    const { sqlite, publicFlag, submit } = setup(showIfFields);
+    sqlite.prepare("UPDATE forms SET on_submit_webhook_url = 'https://hook.example.test/x' WHERE id = 'form-1'").run();
+    expect(await publicFlag()).toBe(false);
+    const res = await submit({ topic: 'AI活用' });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('学びたい言語 は必須項目です');
   });
 });

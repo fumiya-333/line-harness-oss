@@ -34,8 +34,17 @@ const consultationFields = [
   },
 ];
 
+/**
+ * The public form GET. `showIfEnabled` is what the server decides (showIf
+ * present, no webhook, no webinar CTA — there are no CTAs in these tests);
+ * tests override it to play other server decisions.
+ */
 function formDef(fields: unknown[], extra: Record<string, unknown> = {}) {
+  const hasShowIf = fields.some(
+    (f) => f !== null && typeof f === 'object' && (f as { showIf?: unknown }).showIf != null,
+  );
   return {
+    showIfEnabled: hasShowIf && !extra.hasSubmitWebhook,
     id: 'form-1',
     name: '個別相談フォーム',
     description: null,
@@ -290,6 +299,54 @@ describe('LIFF form conditional display: scope', () => {
     expect(sent.dep).toBe('shown');
     // The server evaluates the parsed payload the same way: dep stays visible.
     expect(evaluateFormVisibility(fields, sent).visible).toEqual([true, true]);
+  });
+});
+
+describe('the screen follows only the server flag', () => {
+  test('showIfEnabled: false (e.g. a webinar CTA links the form): every field is shown, required and sent', async () => {
+    const { calls } = await mountForm(formDef(consultationFields, { showIfEnabled: false }));
+
+    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field[data-field-name]'));
+    expect(wrappers.every((w) => !w.hasAttribute('hidden'))).toBe(true);
+
+    typeInto('name', '山田太郎');
+    chooseRadio('topic', 'AI活用');
+    typeInto('ai_tools', 'Claude');
+    expect(wrapper('language').hidden).toBe(false);
+
+    submitForm('liff-form');
+    await Promise.resolve();
+    expect(document.querySelector('.form-error-msg')?.textContent).toBe('学びたい言語 は必須項目です');
+    expect(submitCalls(calls)).toHaveLength(0);
+
+    typeInto('language', 'Python');
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+    expect(submitCalls(calls)[0].raw)
+      .toBe('{"data":{"name":"山田太郎","topic":"AI活用","ai_tools":"Claude","language":"Python"}}');
+  });
+
+  test('an older server without the flag: every field is shown', async () => {
+    const def: Record<string, unknown> = formDef(consultationFields);
+    delete def.showIfEnabled;
+    await mountForm(def as ReturnType<typeof formDef>);
+    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field[data-field-name]'));
+    expect(wrappers).toHaveLength(4);
+    expect(wrappers.every((w) => !w.hasAttribute('hidden'))).toBe(true);
+    chooseRadio('topic', 'AI活用');
+    expect(wrapper('language').hidden).toBe(false);
+  });
+
+  test('an option written with CR still opens its branch (the browser reads it as LF)', async () => {
+    await mountForm(formDef([
+      { name: 'topic', label: 'テーマ', type: 'radio', options: ['AI\r活用', 'その他'] },
+      { name: 'ai', label: 'AI', type: 'text', showIf: { field: 'topic', in: ['AI\r活用'] } },
+    ]));
+    expect(wrapper('ai').hidden).toBe(true);
+    const radio = document.getElementsByName('topic')[0] as HTMLInputElement;
+    expect(radio.value).toBe('AI\n活用'); // HTML turned the CR into LF
+    radio.click();
+    expect(wrapper('ai').hidden).toBe(false);
   });
 });
 

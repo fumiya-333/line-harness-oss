@@ -4,7 +4,7 @@ import {
   getFormsWithStats,
   getFormById,
   createForm,
-  updateFormIfUnchanged,
+  updateForm,
   isFormUsedByWebinar,
   deleteForm,
   getFormSubmissions,
@@ -33,6 +33,7 @@ import {
   evaluateFormVisibility,
   formHasConditions,
   normalizeAnswer,
+  validateAnswerOptions,
   validateAnswerShapes,
   validateFieldConditions,
 } from '../lib/form-visibility.js';
@@ -130,9 +131,35 @@ function publicWebhookConfig(row: DbForm): {
   }
 }
 
+/** The stored fields JSON as an array (invalid or non-array → []). */
+function parseStoredFields(fieldsJson: string | null | undefined): unknown[] {
+  try {
+    const parsed: unknown = JSON.parse(fieldsJson || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether showIf takes effect on this form right now — the single source of
+ * truth for the LIFF client (via the public GET's `showIfEnabled`) and for
+ * submit. True only when the fields have a showIf, there is no submit webhook
+ * and no webinar CTA links to the form. Decided from the DB state at the time
+ * of the request, so a webhook or CTA added later (even concurrently with a
+ * showIf edit) simply turns showIf off; nothing is dropped then.
+ */
+async function showIfEnabledFor(db: D1Database, form: DbForm, fields: unknown[]): Promise<boolean> {
+  const hasSubmitWebhook = Boolean(form.on_submit_webhook_url);
+  if (hasSubmitWebhook || !formHasConditions(fields)) return false;
+  const usedByWebinar = await isFormUsedByWebinar(db, form.id);
+  return conditionsEnabled(fields, { hasSubmitWebhook, usedByWebinar });
+}
+
 function serializePublicForm(
   row: DbForm,
   consultationWebinarSlug: string | null = null,
+  showIfEnabled = false,
 ) {
   return {
     id: row.id,
@@ -147,6 +174,9 @@ function serializePublicForm(
     // CTA. The slug is public routing information; menu/staff IDs remain
     // server-side authorities and are never accepted from the browser.
     consultationWebinarSlug,
+    // The server's run-time decision (showIfEnabledFor). The LIFF client
+    // follows only this flag; older clients ignore it and show every field.
+    showIfEnabled,
     ...publicWebhookConfig(row),
   };
 }
@@ -220,6 +250,7 @@ forms.get('/api/forms/:id', async (c) => {
       : serializePublicForm(
           form,
           await consultationWebinarSlugForForm(c.env.DB, id),
+          await showIfEnabledFor(c.env.DB, form, parseStoredFields(form.fields)),
         );
     return c.json({ success: true, data });
   } catch (err) {
@@ -305,45 +336,37 @@ forms.put('/api/forms/:id', async (c) => {
       ogImageUrl?: string | null;
     }>();
 
-    // The row read here is both what the showIf checks validate and the
-    // optimistic-lock version the UPDATE is conditioned on (see below).
-    const current = await getFormById(c.env.DB, id);
-    if (!current) {
-      return c.json({ success: false, error: 'Form not found' }, 404);
-    }
-
-    // showIf checks run on the form as it will be after this update: values
-    // not sent keep their current value. Only when fields or the webhook
-    // change, so unrelated edits of an existing form are never blocked.
-    if (body.fields !== undefined || body.onSubmitWebhookUrl !== undefined) {
-      let nextFields: unknown = body.fields;
-      if (nextFields === undefined) {
-        try {
-          nextFields = JSON.parse(current.fields || '[]');
-        } catch {
-          nextFields = [];
+    // Early warning only (not atomic): refuse an update that would combine
+    // showIf with a submit webhook or a webinar CTA. Whether showIf actually
+    // takes effect is decided at run time from the form's state at that
+    // moment (showIfEnabledFor), so a combination that slips past this check
+    // through concurrent writes just turns showIf off.
+    const sendsShowIf = Array.isArray(body.fields) && formHasConditions(body.fields);
+    if (sendsShowIf || Boolean(body.onSubmitWebhookUrl)) {
+      const current = await getFormById(c.env.DB, id);
+      if (current) {
+        let nextFields: unknown = body.fields;
+        if (nextFields === undefined) {
+          try {
+            nextFields = JSON.parse(current.fields || '[]');
+          } catch {
+            nextFields = [];
+          }
         }
-      }
-      const nextWebhook =
-        body.onSubmitWebhookUrl !== undefined ? body.onSubmitWebhookUrl : current.on_submit_webhook_url;
-      const conditionError = validateFieldConditions(nextFields, {
-        hasSubmitWebhook: Boolean(nextWebhook),
-      });
-      if (conditionError) {
-        return c.json({ success: false, error: conditionError }, 400);
-      }
-      // The webinar player shows and requires every field, so a form used by
-      // a webinar CTA cannot get showIf.
-      if (
-        body.fields !== undefined &&
-        Array.isArray(body.fields) &&
-        formHasConditions(body.fields) &&
-        (await isFormUsedByWebinar(c.env.DB, id))
-      ) {
-        return c.json(
-          { success: false, error: 'fields: showIf cannot be used on a form that a webinar CTA uses' },
-          400,
-        );
+        const nextWebhook =
+          body.onSubmitWebhookUrl !== undefined ? body.onSubmitWebhookUrl : current.on_submit_webhook_url;
+        const conditionError = validateFieldConditions(nextFields, {
+          hasSubmitWebhook: Boolean(nextWebhook),
+        });
+        if (conditionError) {
+          return c.json({ success: false, error: conditionError }, 400);
+        }
+        if (sendsShowIf && (await isFormUsedByWebinar(c.env.DB, id))) {
+          return c.json(
+            { success: false, error: 'fields: showIf cannot be used on a form that a webinar CTA uses' },
+            400,
+          );
+        }
       }
     }
 
@@ -365,22 +388,14 @@ forms.put('/api/forms/:id', async (c) => {
     if (body.ogDescription !== undefined) updates.ogDescription = body.ogDescription;
     if (body.ogImageUrl !== undefined) updates.ogImageUrl = body.ogImageUrl;
 
-    // Optimistic lock: write only if the row is still the one validated above
-    // (same updated_at, fields and webhook). A concurrent update in between
-    // makes this a 409 instead of silently combining two checked states.
-    const result = await updateFormIfUnchanged(c.env.DB, id, updates as any, current);
-    if (result.status === 'not_found') {
+    const updated = await updateForm(c.env.DB, id, updates as any);
+
+    if (!updated) {
       return c.json({ success: false, error: 'Form not found' }, 404);
-    }
-    if (result.status === 'conflict') {
-      return c.json(
-        { success: false, error: 'The form was changed by another update. Reload and try again.' },
-        409,
-      );
     }
 
     const liffId = (await resolveDefaultLineAccount(c.env.DB))?.liff_id ?? null;
-    return c.json({ success: true, data: serializeForm(result.form, { liffId }) });
+    return c.json({ success: true, data: serializeForm(updated, { liffId }) });
   } catch (err) {
     console.error('PUT /api/forms/:id error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
@@ -479,13 +494,18 @@ forms.post('/api/forms/:id/partial', async (c) => {
     if (!Array.isArray(fields)) fields = [];
     const fieldList = fields as unknown[];
 
-    // Partial saves belong to the two-page X-Link form (webhook forms only).
-    // A form where showIf is enabled is a one-page form without a webhook, so
-    // a partial save for it is refused instead of merging answers whose
-    // visibility is not final yet.
-    if (conditionsEnabled(fieldList, Boolean(form.on_submit_webhook_url))) {
+    // Partial saves exist only for the two-page X-Link form (an x_username
+    // field and a submit webhook); the LIFF client calls /partial for nothing
+    // else. A form where showIf takes effect never has a webhook, so it can
+    // never receive a partial save.
+    const isTwoPageForm =
+      Boolean(form.on_submit_webhook_url) &&
+      fieldList.some(
+        (f) => f !== null && typeof f === 'object' && (f as { name?: unknown }).name === 'x_username',
+      );
+    if (!isTwoPageForm) {
       return c.json(
-        { success: false, error: 'Partial save is not supported for forms that use showIf' },
+        { success: false, error: 'Partial save is only available for two-page X-Link forms' },
         400,
       );
     }
@@ -555,16 +575,19 @@ forms.post('/api/forms/:id/submit', async (c) => {
       showIf?: unknown;
     }>;
 
-    // Conditional display (showIf) — only on forms without a webhook
-    // (conditionsEnabled). Elsewhere this block is skipped entirely and the
-    // form behaves exactly as before: nothing is dropped, every required
-    // field is required.
-    const showIfEnabled = conditionsEnabled(fields, Boolean(form.on_submit_webhook_url));
+    // Conditional display (showIf) — decided now from the DB state
+    // (showIfEnabledFor: showIf present, no webhook, no webinar CTA). When it
+    // does not take effect, this block is skipped entirely and the form
+    // behaves exactly as before: nothing is dropped, every required field is
+    // required — even if the screen was opened while showIf was on.
+    const showIfEnabled = Array.isArray(fields) && (await showIfEnabledFor(c.env.DB, form, fields));
     let visible: boolean[] | null = null;
     if (showIfEnabled) {
       // Every answer sent for a defined field must have its type's shape
-      // (checkbox: string[], others: string), hidden ones included.
-      const shapeError = validateAnswerShapes(fields, submissionData);
+      // (checkbox: string[], others: string), hidden ones included, and a
+      // chosen radio / select / checkbox value must be one of the options.
+      const shapeError =
+        validateAnswerShapes(fields, submissionData) ?? validateAnswerOptions(fields, submissionData);
       if (shapeError) {
         return c.json({ success: false, error: `Invalid answer: ${shapeError}` }, 400);
       }

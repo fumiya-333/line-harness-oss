@@ -4,8 +4,10 @@ import {
   evaluateFormVisibility,
   formHasConditions,
   normalizeAnswer,
+  normalizeNewlines,
   parseShowIf,
   storedFieldsHaveConditions,
+  validateAnswerOptions,
   validateAnswerShapes,
   validateFieldConditions,
   wrapFormFieldHtml,
@@ -230,12 +232,14 @@ describe('answer normalization (same rule for client and submit)', () => {
   });
 });
 
-describe('scope: showIf only on forms without a submit webhook', () => {
-  test('conditionsEnabled is true only with showIf and no webhook', () => {
-    expect(conditionsEnabled(consultationFields, false)).toBe(true);
-    expect(conditionsEnabled(consultationFields, true)).toBe(false);
-    expect(conditionsEnabled([{ name: 'a', type: 'text' }], false)).toBe(false);
-    expect(conditionsEnabled([{ name: 'a', type: 'text', showIf: null }], false)).toBe(false);
+describe('scope: showIf only on one-page forms (no webhook, no webinar CTA)', () => {
+  test('conditionsEnabled is true only with showIf, no webhook and no webinar CTA', () => {
+    const none = { hasSubmitWebhook: false, usedByWebinar: false };
+    expect(conditionsEnabled(consultationFields, none)).toBe(true);
+    expect(conditionsEnabled(consultationFields, { ...none, hasSubmitWebhook: true })).toBe(false);
+    expect(conditionsEnabled(consultationFields, { ...none, usedByWebinar: true })).toBe(false);
+    expect(conditionsEnabled([{ name: 'a', type: 'text' }], none)).toBe(false);
+    expect(conditionsEnabled([{ name: 'a', type: 'text', showIf: null }], none)).toBe(false);
   });
 
   test('x_username is an ordinary field: it follows showIf and can be branched on', () => {
@@ -329,6 +333,13 @@ describe('validateFieldConditions (save-time check)', () => {
     expect(storedFieldsHaveConditions(undefined)).toBe(false);
   });
 
+  test('LF line breaks are allowed in options and showIf.in', () => {
+    expect(validateFieldConditions([
+      { name: 'a', type: 'radio', options: ['A\nB'] },
+      { name: 'b', type: 'text', showIf: { field: 'a', in: ['A\nB'] } },
+    ], noWebhook)).toBeNull();
+  });
+
   test('accepts a well-formed conditional form without a webhook', () => {
     expect(validateFieldConditions(consultationFields, noWebhook)).toBeNull();
   });
@@ -355,6 +366,10 @@ describe('validateFieldConditions (save-time check)', () => {
     ['__proto__ name', [{ name: 'a' }, { name: '__proto__', showIf: { field: 'a', in: ['x'] } }], /"__proto__" is reserved/],
     ['constructor name', [{ name: 'constructor' }, { name: 'b', showIf: { field: 'constructor', in: ['x'] } }], /"constructor" is reserved/],
     ['prototype name', [{ name: 'prototype' }, { name: 'b', showIf: { field: 'a', in: ['x'] } }], /"prototype" is reserved/],
+    ['a CR in an option', [{ name: 'a', type: 'radio', options: ['A\rB'] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /an option of "a" contains a control character/],
+    ['a TAB in an option', [{ name: 'a', type: 'radio', options: ['A\tB'] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /an option of "a" contains a control character/],
+    ['a CR in showIf.in', [{ name: 'a', type: 'radio', options: ['A'] }, { name: 'b', showIf: { field: 'a', in: ['A\r'] } }], /a showIf.in value on "b" contains a control character/],
+    ['a DEL in showIf.in', [{ name: 'a', type: 'radio', options: ['A'] }, { name: 'b', showIf: { field: 'a', in: ['A\u007f'] } }], /a showIf.in value on "b" contains a control character/],
     ['blank option', [{ name: 'a', type: 'checkbox', options: ['A', ' '] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /"a" has a blank option/],
     ['field not a string', [{ name: 'a' }, { name: 'b', showIf: { field: 1, in: ['x'] } }], /invalid showIf on "b"/],
     ['in not an array', [{ name: 'a' }, { name: 'b', showIf: { field: 'a', in: 'x' } }], /invalid showIf on "b"/],
@@ -373,6 +388,57 @@ describe('validateFieldConditions (save-time check)', () => {
     ],
   ])('rejects %s', (_label, fields, message) => {
     expect(validateFieldConditions(fields, noWebhook)).toMatch(message);
+  });
+});
+
+describe('line breaks (HTML turns CR in attribute values into LF)', () => {
+  test('normalizeNewlines unifies CRLF and CR to LF', () => {
+    expect(normalizeNewlines('a\r\nb\rc\nd')).toBe('a\nb\nc\nd');
+  });
+
+  test('an option and `in` written with CR match the LF value the browser sends', () => {
+    const fields = [
+      { name: 'topic', type: 'radio', options: ['AI\r活用', 'その他'] },
+      { name: 'ai', type: 'text', showIf: { field: 'topic', in: ['AI\r活用'] } },
+      { name: 'tags', type: 'checkbox', options: ['x\r\ny'] },
+      { name: 'xy', type: 'text', showIf: { field: 'tags', in: ['x\ny'] } },
+    ];
+    // What the browser sends after parsing value="AI\r活用" is "AI\n活用".
+    expect(evaluateFormVisibility(fields, { topic: 'AI\n活用', tags: ['x\ny'] }).visible)
+      .toEqual([true, true, true, true]);
+    expect(evaluateFormVisibility(fields, { topic: 'AI\r\n活用', tags: ['x\ry'] }).visible)
+      .toEqual([true, true, true, true]);
+    expect(validateAnswerOptions(fields, { topic: 'AI\n活用', tags: ['x\ny'] })).toBeNull();
+  });
+});
+
+describe('validateAnswerOptions (submit-time check on showIf forms)', () => {
+  const fields = [
+    { name: 'topic', type: 'radio', options: ['AI活用', 'プログラミング'] },
+    { name: 'plan', type: 'select', options: ['A', 'B'] },
+    { name: 'tags', type: 'checkbox', options: ['x', 'y'] },
+    { name: 'memo', type: 'text' },
+  ];
+
+  test('accepts options, unanswered values and free text', () => {
+    expect(validateAnswerOptions(fields, { topic: 'AI活用', plan: 'B', tags: ['x', 'y'], memo: 'anything' })).toBeNull();
+    expect(validateAnswerOptions(fields, { topic: '', plan: '', tags: [] })).toBeNull();
+    expect(validateAnswerOptions(fields, {})).toBeNull();
+  });
+
+  test.each([
+    ['a radio value outside the options', { topic: 'その他' }, /topic: "その他" is not one of the options/],
+    ['a blank radio value (not "")', { topic: ' ' }, /topic: " " is not one of the options/],
+    ['a select value outside the options', { plan: 'C' }, /plan: "C" is not one of the options/],
+    ['a checkbox element outside the options', { tags: ['x', 'z'] }, /tags: "z" is not one of the options/],
+    ['an empty checkbox element', { tags: [''] }, /tags: "" is not one of the options/],
+  ])('rejects %s', (_label, answers, message) => {
+    expect(validateAnswerOptions(fields, answers as Record<string, unknown>)).toMatch(message);
+  });
+
+  test('a radio without options accepts only unanswered', () => {
+    expect(validateAnswerOptions([{ name: 'r', type: 'radio' }], { r: 'x' })).toMatch(/not one of the options/);
+    expect(validateAnswerOptions([{ name: 'r', type: 'radio' }], { r: '' })).toBeNull();
   });
 });
 
