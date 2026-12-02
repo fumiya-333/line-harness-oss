@@ -580,27 +580,33 @@ describe('the real page head (index.html) does not interfere with field lookup',
   });
 });
 
-describe('two-page X-Link form: the partial save response (DA round 10, M2)', () => {
+describe('two-page X-Link form: the partial save response', () => {
   const twoPageFields = [
     { name: 'q1', label: 'Q1', type: 'radio', required: true, options: ['A', 'B'] },
     { name: 'memo', label: 'メモ', type: 'text' },
     { name: 'x_username', label: 'X ID', type: 'text', required: true },
   ];
   const page2Hidden = () => document.getElementById('form-page-2')!.hidden;
+  const REOPEN = 'フォームが更新されました。開き直してください';
 
-  test('400 (e.g. the webhook was removed after opening): stays on page 1 and asks to reopen', async () => {
-    const { calls } = await mountForm(
-      formDef(twoPageFields, { hasSubmitWebhook: true }),
-      undefined,
-      () => jsonResponse({ success: false, error: 'Partial save is only available for two-page X-Link forms' }, 400),
-    );
+  async function openAndPressNext(partialResponse?: () => Response) {
+    const mounted = await mountForm(formDef(twoPageFields, { hasSubmitWebhook: true }), undefined, partialResponse);
     chooseRadio('q1', 'A');
     typeInto('memo', '<b>メモ</b>');
     submitForm('survey-form');
+    return mounted;
+  }
 
-    await vi.waitFor(() =>
-      expect(document.querySelector('.form-error-msg')?.textContent).toBe('フォームが更新されました。開き直してください'),
+  test('① the dedicated 400 (PARTIAL_NOT_AVAILABLE): stays on page 1 and asks to reopen', async () => {
+    const { calls } = await openAndPressNext(() =>
+      jsonResponse({
+        success: false,
+        error: 'Partial save is only available for two-page X-Link forms',
+        code: 'PARTIAL_NOT_AVAILABLE',
+      }, 400),
     );
+
+    await vi.waitFor(() => expect(document.querySelector('.form-error-msg')?.textContent).toBe(REOPEN));
     expect(calls.filter((c) => c.url === '/api/forms/form-1/partial')).toHaveLength(1);
     expect(page2Hidden()).toBe(true);
     expect(document.getElementById('form-page-1')!.hidden).toBe(false);
@@ -613,7 +619,18 @@ describe('two-page X-Link form: the partial save response (DA round 10, M2)', ()
     expect(document.querySelector('.form-error-msg')!.children).toHaveLength(0);
   });
 
-  test('200: moves to page 2 with the same partial JSON as before', async () => {
+  test.each([
+    ['② 500 (e.g. a temporary metadata write failure)', () => jsonResponse({ success: false, error: 'Internal server error' }, 500)],
+    ['③ another 400 without the dedicated code', () => jsonResponse({ success: false, error: 'Bad request' }, 400)],
+    ['a 400 whose body is not JSON', () => new Response('Bad Request', { status: 400 })],
+    ['a 404', () => jsonResponse({ success: false, error: 'Form not found' }, 404)],
+  ])('%s: moves on to page 2, as before', async (_label, partialResponse) => {
+    await openAndPressNext(partialResponse);
+    await vi.waitFor(() => expect(page2Hidden()).toBe(false));
+    expect(document.querySelector('.form-error-msg')).toBeNull();
+  });
+
+  test('④ 200: moves to page 2 with the same partial JSON as before', async () => {
     const { calls } = await mountForm(formDef(twoPageFields, { hasSubmitWebhook: true }));
     chooseRadio('q1', 'B');
     typeInto('memo', ' memo ');
@@ -626,14 +643,8 @@ describe('two-page X-Link form: the partial save response (DA round 10, M2)', ()
     expect(document.querySelector('.form-error-msg')).toBeNull();
   });
 
-  test('a network failure (fetch throws) still moves on, as before', async () => {
-    await mountForm(
-      formDef(twoPageFields, { hasSubmitWebhook: true }),
-      undefined,
-      () => { throw new TypeError('Failed to fetch'); },
-    );
-    chooseRadio('q1', 'A');
-    submitForm('survey-form');
+  test('⑤ a network failure (fetch throws): still moves on, as before', async () => {
+    await openAndPressNext(() => { throw new TypeError('Failed to fetch'); });
     await vi.waitFor(() => expect(page2Hidden()).toBe(false));
     expect(document.querySelector('.form-error-msg')).toBeNull();
   });

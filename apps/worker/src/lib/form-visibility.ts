@@ -77,6 +77,14 @@ export const RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set([
   '_webhookResult',
 ]);
 
+/**
+ * `code` of the 400 that POST /api/forms/:id/partial returns when the form
+ * does not take partial saves (not, or no longer, a two-page X-Link form).
+ * The two-page LIFF page stays on page 1 and asks to reopen the form only for
+ * this code; any other failure moves on to page 2 as before.
+ */
+export const PARTIAL_NOT_AVAILABLE_CODE = 'PARTIAL_NOT_AVAILABLE';
+
 /** Returns the condition, or null when there is none or it is malformed. */
 export function parseShowIf(showIf: unknown): FormFieldShowIf | null {
   if (showIf === null || typeof showIf !== 'object' || Array.isArray(showIf)) return null;

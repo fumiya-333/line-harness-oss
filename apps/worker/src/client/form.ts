@@ -14,6 +14,7 @@ import {
   evaluateFormVisibility,
   formFieldWrapperAttrs,
   normalizeAnswer,
+  PARTIAL_NOT_AVAILABLE_CODE,
   type FormFieldShowIf,
   type FormFieldType,
 } from '../lib/form-visibility.js';
@@ -655,17 +656,21 @@ function render(): void {
         }
       }
 
-      // A response that is not ok (e.g. 400 because the form changed after
-      // this page was opened and no longer takes partial saves) means the
-      // page-1 answers were not saved: stay on page 1 and ask to reopen the
-      // form. A network failure (fetch throws) moves on as before.
+      // Only the server's dedicated 400 (the form changed after this page was
+      // opened and no longer takes partial saves) keeps the page on page 1
+      // with a request to reopen the form. Any other failure — 500, other
+      // non-2xx, a body that is not JSON, a network error — moves on to page
+      // 2 as before, so the final submit can still record the answers.
       let partialRefused = false;
       try {
         const partialRes = await apiCall(`/api/forms/${formDef.id}/partial`, {
           method: 'POST',
           body: JSON.stringify({ data: surveyData }),
         });
-        partialRefused = !partialRes.ok;
+        if (partialRes.status === 400) {
+          const body = await partialRes.json().catch(() => null) as { code?: unknown } | null;
+          partialRefused = body?.code === PARTIAL_NOT_AVAILABLE_CODE;
+        }
       } catch { /* non-blocking */ }
       if (partialRefused) {
         nextBtn.disabled = false;

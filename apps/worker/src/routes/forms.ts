@@ -35,6 +35,7 @@ import {
   evaluateFormVisibility,
   formHasConditions,
   normalizeAnswer,
+  PARTIAL_NOT_AVAILABLE_CODE,
   validateAnswerOptions,
   validateAnswerShapes,
   validateFieldConditions,
@@ -542,7 +543,13 @@ forms.post('/api/forms/:id/partial', async (c) => {
       );
     if (!isTwoPageForm) {
       return c.json(
-        { success: false, error: 'Partial save is only available for two-page X-Link forms' },
+        {
+          success: false,
+          error: 'Partial save is only available for two-page X-Link forms',
+          // Lets the two-page page tell "this form no longer takes partial
+          // saves" (reopen the form) from other failures (move on as before).
+          code: PARTIAL_NOT_AVAILABLE_CODE,
+        },
         400,
       );
     }

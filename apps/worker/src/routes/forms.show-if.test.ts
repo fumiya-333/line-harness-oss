@@ -586,9 +586,27 @@ describe('partial save (two-page X-Link forms only)', () => {
     const { bindings, bind } = env();
     const res = await partial(bindings, { name: '山田太郎', topic: 'AI活用', language: 'Python' });
     expect(res.status).toBe(400);
-    expect(((await res.json()) as { error: string }).error)
-      .toBe('Partial save is only available for two-page X-Link forms');
+    // The dedicated code lets the two-page page tell this refusal from
+    // other failures.
+    expect(await res.json()).toEqual({
+      success: false,
+      error: 'Partial save is only available for two-page X-Link forms',
+      code: 'PARTIAL_NOT_AVAILABLE',
+    });
     expect(bind).not.toHaveBeenCalled();
+  });
+
+  test('other /partial errors keep their old shape (no code)', async () => {
+    mocks.getFormById.mockResolvedValue(null);
+    const { bindings } = env();
+    const missing = await partial(bindings, { language: 'Python' });
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ success: false, error: 'Form not found' });
+
+    mocks.verifyCallerLineUserId.mockResolvedValue(null);
+    const unauthorized = await partial(bindings, { language: 'Python' });
+    expect(unauthorized.status).toBe(401);
+    expect(await unauthorized.json()).toEqual({ success: false, error: 'Unauthorized' });
   });
 
   test('an unknown form id is 404 and writes nothing', async () => {
