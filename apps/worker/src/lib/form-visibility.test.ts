@@ -2,7 +2,9 @@ import { describe, expect, test } from 'vitest';
 import {
   evaluateFormVisibility,
   formHasConditions,
+  normalizeAnswer,
   parseShowIf,
+  validateFieldConditions,
   wrapFormFieldHtml,
 } from './form-visibility.js';
 
@@ -163,6 +165,161 @@ describe('evaluateFormVisibility', () => {
     expect(a.hiddenNames.has('note')).toBe(false);
     const c = evaluateFormVisibility(fields, { topic: 'C' });
     expect(c.hiddenNames.has('note')).toBe(true);
+  });
+});
+
+describe('answer normalization (same rule for client, partial and submit)', () => {
+  test('normalizeAnswer: strings are trimmed, checkbox arrays are stringified and trimmed', () => {
+    expect(normalizeAnswer('radio', '  AI活用 ')).toBe('AI活用');
+    expect(normalizeAnswer('text', '   ')).toBeNull();
+    expect(normalizeAnswer('select', '')).toBeNull();
+    expect(normalizeAnswer('text', undefined)).toBeNull();
+    expect(normalizeAnswer('checkbox', [' A ', 1, true, '', '  ', null, {}])).toEqual(['A', '1', 'true']);
+    expect(normalizeAnswer('checkbox', [])).toBeNull();
+    expect(normalizeAnswer('checkbox', ['', ' '])).toBeNull();
+  });
+
+  test('the answer shape follows the referenced field type; a wrong shape is unanswered', () => {
+    expect(normalizeAnswer('radio', ['AI活用'])).toBeNull();
+    expect(normalizeAnswer('checkbox', 'AI活用')).toBeNull();
+    expect(normalizeAnswer('number', 5)).toBeNull();
+
+    const radioParent = [
+      { name: 'topic', type: 'radio' },
+      { name: 'x', type: 'text', showIf: { field: 'topic', in: ['AI活用'] } },
+    ];
+    expect(evaluateFormVisibility(radioParent, { topic: ['AI活用'] }).visible).toEqual([true, false]);
+
+    const checkboxParent = [
+      { name: 'topics', type: 'checkbox' },
+      { name: 'x', type: 'text', showIf: { field: 'topics', in: ['AI活用'] } },
+    ];
+    expect(evaluateFormVisibility(checkboxParent, { topics: 'AI活用' }).visible).toEqual([true, false]);
+    expect(evaluateFormVisibility(checkboxParent, { topics: [' AI活用 '] }).visible).toEqual([true, true]);
+  });
+
+  test('surrounding whitespace in the answer and in `in` is ignored', () => {
+    const fields = [
+      { name: 'topic', type: 'text' },
+      { name: 'x', type: 'text', showIf: { field: 'topic', in: [' AI '] } },
+    ];
+    expect(evaluateFormVisibility(fields, { topic: '  AI ' }).visible).toEqual([true, true]);
+    expect(evaluateFormVisibility(fields, { topic: 'AI' }).visible).toEqual([true, true]);
+  });
+
+  test('in: [""] matches unanswered, whether missing, empty, blank or []', () => {
+    const fields = [
+      { name: 'topic', type: 'radio' },
+      { name: 'tags', type: 'checkbox' },
+      { name: 'a', type: 'text', showIf: { field: 'topic', in: [''] } },
+      { name: 'b', type: 'text', showIf: { field: 'tags', in: [''] } },
+    ];
+    for (const answers of [
+      {},
+      { topic: '', tags: [] },
+      { topic: '  ', tags: [''] },
+      { topic: ['x'], tags: 'x' }, // wrong shapes count as unanswered
+    ]) {
+      expect(evaluateFormVisibility(fields, answers).visible).toEqual([true, true, true, true]);
+    }
+    expect(evaluateFormVisibility(fields, { topic: 'x', tags: ['y'] }).visible)
+      .toEqual([true, true, false, false]);
+  });
+});
+
+describe('x_username (two-page X-Link form) is never hidden nor branched on', () => {
+  test('a showIf on x_username is ignored', () => {
+    const fields = [
+      { name: 'topic', type: 'radio' },
+      { name: 'x_username', type: 'text', showIf: { field: 'topic', in: ['X'] } },
+    ];
+    const result = evaluateFormVisibility(fields, { topic: 'other' });
+    expect(result.visible).toEqual([true, true]);
+    expect(result.hiddenNames.size).toBe(0);
+  });
+
+  test('a field whose showIf refers to x_username is always shown', () => {
+    const fields = [
+      { name: 'x_username', type: 'text' },
+      { name: 'note', type: 'text', required: true, showIf: { field: 'x_username', in: ['alice'] } },
+    ];
+    expect(evaluateFormVisibility(fields, { x_username: 'bob' }).visible).toEqual([true, true]);
+    expect(evaluateFormVisibility(fields, {}).visible).toEqual([true, true]);
+  });
+});
+
+describe('long chains', () => {
+  test('evaluates a 10,000-field dependency chain without recursion', () => {
+    // Each field depends on the NEXT one, so evaluating f0 first has to walk
+    // the whole chain (the recursive version threw RangeError here).
+    const n = 10_000;
+    const last = n - 1;
+    const fields = Array.from({ length: n }, (_, i) =>
+      i === last
+        ? { name: `f${i}`, type: 'text' }
+        : { name: `f${i}`, type: 'text', showIf: { field: `f${i + 1}`, in: ['y'] } },
+    );
+    const allYes = Object.fromEntries(fields.map((f) => [f.name, 'y']));
+    expect(evaluateFormVisibility(fields, allYes).visible.every(Boolean)).toBe(true);
+
+    const brokenAtRoot = { ...allYes, [`f${last}`]: 'n' };
+    const result = evaluateFormVisibility(fields, brokenAtRoot);
+    expect(result.visible[last]).toBe(true);
+    expect(result.visible.slice(0, last).some(Boolean)).toBe(false);
+    expect(result.hiddenNames.size).toBe(n - 1);
+  });
+});
+
+describe('validateFieldConditions (save-time check)', () => {
+  test('fields without any showIf are not checked (existing forms keep working)', () => {
+    expect(validateFieldConditions([
+      { name: 'a', type: 'text' },
+      { name: 'a', type: 'text' }, // duplicate, but no showIf in the form
+    ])).toBeNull();
+    expect(validateFieldConditions(undefined)).toBeNull();
+    expect(validateFieldConditions('not-an-array')).toBeNull();
+    expect(validateFieldConditions([{ name: 'a', showIf: null }])).toBeNull();
+  });
+
+  test('accepts a well-formed conditional form', () => {
+    expect(validateFieldConditions(consultationFields)).toBeNull();
+  });
+
+  test.each([
+    [
+      'duplicate names',
+      [
+        { name: 'topic', type: 'radio' },
+        { name: 'note', type: 'text', showIf: { field: 'topic', in: ['A'] } },
+        { name: 'note', type: 'text', showIf: { field: 'topic', in: ['B'] } },
+      ],
+      /duplicate field name "note"/,
+    ],
+    ['field not a string', [{ name: 'a' }, { name: 'b', showIf: { field: 1, in: ['x'] } }], /invalid showIf on "b"/],
+    ['in not an array', [{ name: 'a' }, { name: 'b', showIf: { field: 'a', in: 'x' } }], /invalid showIf on "b"/],
+    ['in with non-strings', [{ name: 'a' }, { name: 'b', showIf: { field: 'a', in: [1] } }], /invalid showIf on "b"/],
+    ['showIf not an object', [{ name: 'a' }, { name: 'b', showIf: 'a' }], /invalid showIf on "b"/],
+    ['unknown field', [{ name: 'a' }, { name: 'b', showIf: { field: 'zzz', in: ['x'] } }], /unknown field "zzz"/],
+    ['self reference', [{ name: 'a', showIf: { field: 'a', in: ['x'] } }], /refers to itself/],
+    [
+      'cycle',
+      [
+        { name: 'a', showIf: { field: 'c', in: ['x'] } },
+        { name: 'b', showIf: { field: 'a', in: ['x'] } },
+        { name: 'c', showIf: { field: 'b', in: ['x'] } },
+      ],
+      /form a cycle/,
+    ],
+  ])('rejects %s', (_label, fields, message) => {
+    expect(validateFieldConditions(fields)).toMatch(message);
+  });
+
+  test('conditions on / to x_username are allowed (ignored at evaluation)', () => {
+    expect(validateFieldConditions([
+      { name: 'topic', type: 'radio' },
+      { name: 'x_username', type: 'text', showIf: { field: 'topic', in: ['X'] } },
+      { name: 'note', type: 'text', showIf: { field: 'x_username', in: ['alice'] } },
+    ])).toBeNull();
   });
 });
 

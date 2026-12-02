@@ -27,7 +27,11 @@ import type {
 } from '@line-crm/db';
 import type { Env } from '../index.js';
 import { awardActivityMileage } from '../services/activity-mileage.js';
-import { evaluateFormVisibility } from '../lib/form-visibility.js';
+import {
+  evaluateFormVisibility,
+  formHasConditions,
+  validateFieldConditions,
+} from '../lib/form-visibility.js';
 
 const forms = new Hono<Env>();
 
@@ -243,6 +247,10 @@ forms.post('/api/forms', async (c) => {
     if (!body.name) {
       return c.json({ success: false, error: 'name is required' }, 400);
     }
+    const conditionError = validateFieldConditions(body.fields);
+    if (conditionError) {
+      return c.json({ success: false, error: conditionError }, 400);
+    }
 
     const form = await createForm(c.env.DB, {
       name: body.name,
@@ -290,6 +298,13 @@ forms.put('/api/forms/:id', async (c) => {
       ogDescription?: string | null;
       ogImageUrl?: string | null;
     }>();
+
+    if (body.fields !== undefined) {
+      const conditionError = validateFieldConditions(body.fields);
+      if (conditionError) {
+        return c.json({ success: false, error: conditionError }, 400);
+      }
+    }
 
     // Only include fields that were explicitly sent (avoid undefined → null conversion)
     const updates: Record<string, unknown> = {};
@@ -400,9 +415,29 @@ forms.post('/api/forms/:id/partial', async (c) => {
       return c.json({ success: false, error: 'Friend not found' }, 404);
     }
 
+    // Conditional display (showIf): drop answers to fields that are hidden
+    // given the answers in this partial save. A field whose referenced answer
+    // is not part of this request counts as unanswered (so it is dropped);
+    // the final submit carries every answer and decides for good.
+    const partialData: Record<string, unknown> = { ...body.data };
+    const form = await getFormById(c.env.DB, c.req.param('id'));
+    if (form) {
+      let fields: unknown = [];
+      try {
+        fields = JSON.parse(form.fields || '[]');
+      } catch {
+        fields = [];
+      }
+      if (Array.isArray(fields) && formHasConditions(fields)) {
+        for (const name of evaluateFormVisibility(fields, partialData).hiddenNames) {
+          delete partialData[name];
+        }
+      }
+    }
+
     // Save survey data to friend metadata (merge with existing)
     const existingMeta = friend.metadata ? JSON.parse(friend.metadata) : {};
-    const merged = { ...existingMeta, ...body.data };
+    const merged = { ...existingMeta, ...partialData };
     await c.env.DB.prepare(
       'UPDATE friends SET metadata = ?, updated_at = ? WHERE id = ?',
     ).bind(JSON.stringify(merged), jstNow(), friend.id).run();
@@ -460,12 +495,17 @@ forms.post('/api/forms/:id/submit', async (c) => {
       delete submissionData[name];
     }
 
-    // Validate required fields (hidden fields are not required)
+    // Validate required fields (hidden fields are not required). On forms that
+    // use showIf, an empty checkbox array also counts as unanswered, matching
+    // the LIFF client; forms without showIf keep the original rule.
+    const strictCheckbox = formHasConditions(fields);
     for (const [index, field] of fields.entries()) {
       if (!visibility.visible[index]) continue;
       if (field.required) {
         const val = submissionData[field.name];
-        if (val === undefined || val === null || val === '') {
+        const emptyCheckbox =
+          strictCheckbox && field.type === 'checkbox' && Array.isArray(val) && val.length === 0;
+        if (val === undefined || val === null || val === '' || emptyCheckbox) {
           return c.json(
             { success: false, error: `${field.label} は必須項目です` },
             400,

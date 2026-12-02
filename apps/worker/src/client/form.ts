@@ -126,7 +126,8 @@ let _replierPoolReady = false;
 function escapeHtml(str: string): string {
   const div = document.createElement('div');
   div.textContent = str;
-  return div.innerHTML;
+  // innerHTML does not escape quotes; values also go into "..." attributes.
+  return div.innerHTML.replace(/"/g, '&quot;');
 }
 
 function apiCall(path: string, options?: RequestInit): Promise<Response> {
@@ -258,32 +259,41 @@ function renderFieldInner(field: FormField): string {
 
 // ========== Conditional Display (showIf) ==========
 
+// Field inputs are looked up with getElementsByName, never by putting the
+// field name into a CSS selector (a name like `a"b` would make it throw).
+type FieldInputElement = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+
+/** First element with this name (same as `[name="..."]` in document order). */
+function fieldInput(name: string): FieldInputElement | null {
+  return (document.getElementsByName(name)[0] as FieldInputElement | undefined) ?? null;
+}
+
+/** Checked radio / checkbox inputs with this name (same as `input[name="..."]:checked`). */
+function checkedInputs(name: string): HTMLInputElement[] {
+  return Array.from(document.getElementsByName(name)).filter(
+    (el): el is HTMLInputElement => el.tagName === 'INPUT' && (el as HTMLInputElement).checked,
+  );
+}
+
 /** Reads one field's current answer from the DOM (same shape as the submit payload). */
 function readFieldAnswer(field: FormField): string | string[] {
-  if (field.type === 'checkbox') {
-    return Array.from(
-      document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]:checked`),
-    ).map((el) => el.value);
-  }
-  if (field.type === 'radio') {
-    return document.querySelector<HTMLInputElement>(`input[name="${field.name}"]:checked`)?.value ?? '';
-  }
-  return document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
-    `[name="${field.name}"]`,
-  )?.value ?? '';
+  if (field.type === 'checkbox') return checkedInputs(field.name).map((el) => el.value);
+  if (field.type === 'radio') return checkedInputs(field.name)[0]?.value ?? '';
+  return fieldInput(field.name)?.value ?? '';
 }
 
 /** Names of fields currently hidden by `showIf`, evaluated against the live answers. */
 function hiddenFieldNames(): Set<string> {
   const { formDef } = state;
   if (!formDef || !formHasConditions(formDef.fields)) return new Set();
-  const answers: Record<string, unknown> = {};
+  const answers: Record<string, unknown> = Object.create(null);
   for (const field of formDef.fields) answers[field.name] = readFieldAnswer(field);
   return evaluateFormVisibility(formDef.fields, answers).hiddenNames;
 }
 
 /** Re-evaluates every field's visibility and toggles `hidden` on its wrapper. */
 function refreshFieldVisibility(): void {
+  if (!state.formDef || !formHasConditions(state.formDef.fields)) return;
   const hidden = hiddenFieldNames();
   document.querySelectorAll<HTMLElement>('.form-field[data-field-name]').forEach((wrapper) => {
     const name = wrapper.dataset.fieldName ?? '';
@@ -557,19 +567,19 @@ function render(): void {
       for (const field of surveyFields) {
         if (!field.required || hidden.has(field.name)) continue;
         if (field.type === 'checkbox') {
-          const checked = document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]:checked`);
+          const checked = checkedInputs(field.name);
           if (checked.length === 0) {
             showFieldError(`${field.label} は必須項目です`);
             return;
           }
         } else if (field.type === 'radio') {
-          const checked = document.querySelector<HTMLInputElement>(`input[name="${field.name}"]:checked`);
+          const checked = checkedInputs(field.name)[0];
           if (!checked) {
             showFieldError(`${field.label} は必須項目です`);
             return;
           }
         } else {
-          const el = document.querySelector<HTMLInputElement>(`[name="${field.name}"]`);
+          const el = fieldInput(field.name);
           if (!el || !el.value.trim()) {
             showFieldError(`${field.label} は必須項目です`);
             return;
@@ -586,11 +596,11 @@ function render(): void {
       for (const field of surveyFields) {
         if (hidden.has(field.name)) continue;
         if (field.type === 'checkbox') {
-          surveyData[field.name] = Array.from(document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]:checked`)).map((el) => el.value);
+          surveyData[field.name] = checkedInputs(field.name).map((el) => el.value);
         } else if (field.type === 'radio') {
-          surveyData[field.name] = document.querySelector<HTMLInputElement>(`input[name="${field.name}"]:checked`)?.value ?? '';
+          surveyData[field.name] = checkedInputs(field.name)[0]?.value ?? '';
         } else {
-          surveyData[field.name] = (document.querySelector<HTMLInputElement>(`[name="${field.name}"]`)?.value ?? '').trim();
+          surveyData[field.name] = (fieldInput(field.name)?.value ?? '').trim();
         }
       }
 
@@ -1008,24 +1018,7 @@ function collectFormData(): Record<string, unknown> {
 
   for (const field of formDef.fields) {
     if (hidden.has(field.name)) continue;
-    if (field.type === 'checkbox') {
-      const checked = Array.from(
-        document.querySelectorAll<HTMLInputElement>(
-          `input[name="${field.name}"]:checked`,
-        ),
-      ).map((el) => el.value);
-      result[field.name] = checked;
-    } else if (field.type === 'radio') {
-      const checked = document.querySelector<HTMLInputElement>(
-        `input[name="${field.name}"]:checked`,
-      );
-      result[field.name] = checked?.value ?? '';
-    } else {
-      const el = document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
-        `[name="${field.name}"]`,
-      );
-      result[field.name] = el?.value ?? '';
-    }
+    result[field.name] = readFieldAnswer(field);
   }
 
   return result;
@@ -1040,19 +1033,11 @@ function validateForm(): string | null {
     if (!field.required || hidden.has(field.name)) continue;
 
     if (field.type === 'checkbox') {
-      const checked = document.querySelectorAll<HTMLInputElement>(
-        `input[name="${field.name}"]:checked`,
-      );
-      if (checked.length === 0) return `${field.label} は必須項目です`;
+      if (checkedInputs(field.name).length === 0) return `${field.label} は必須項目です`;
     } else if (field.type === 'radio') {
-      const checked = document.querySelector<HTMLInputElement>(
-        `input[name="${field.name}"]:checked`,
-      );
-      if (!checked) return `${field.label} は必須項目です`;
+      if (!checkedInputs(field.name)[0]) return `${field.label} は必須項目です`;
     } else {
-      const el = document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
-        `[name="${field.name}"]`,
-      );
+      const el = fieldInput(field.name);
       if (!el || !el.value.trim()) return `${field.label} は必須項目です`;
     }
   }
@@ -1239,6 +1224,7 @@ function attachXAutocomplete(): void {
 
   function selectSuggestion(username: string): void {
     input!.value = username;
+    refreshFieldVisibility(); // .value changes fire no input/change event
     state.verifiedXUsername = username;
     hideSuggestions();
     input!.focus();
@@ -1352,7 +1338,10 @@ function attachXAutocomplete(): void {
         // Allow submit for any verified user (server-side webhook does final eligibility check)
         if (!verifyData.userNotFound) {
           state.verifiedXUsername = clean;
-          if (input) input.value = clean; // normalize input (strip @)
+          if (input) {
+            input.value = clean; // normalize input (strip @)
+            refreshFieldVisibility(); // .value changes fire no input/change event
+          }
         }
       }
     } catch {
@@ -1480,7 +1469,7 @@ function attachFormEvents(): void {
   });
   attachXAutocomplete();
   attachVisibilityEvents();
-  if (state.formDef && formHasConditions(state.formDef.fields)) refreshFieldVisibility();
+  refreshFieldVisibility(); // no-op for forms without showIf
 }
 
 // ========== Init ==========

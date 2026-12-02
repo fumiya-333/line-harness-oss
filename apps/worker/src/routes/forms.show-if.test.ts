@@ -100,9 +100,11 @@ const baseForm = {
   updated_at: '2026-08-01T00:00:00+09:00',
 };
 
+// line_user_id is set so the submit reply goes all the way through the
+// Harness proxy (the reply is built from submissionData).
 const friend = {
   id: 'friend-real',
-  line_user_id: null,
+  line_user_id: 'U-real',
   line_account_id: null,
   display_name: 'Real User',
   metadata: JSON.stringify({ existing: true }),
@@ -150,6 +152,32 @@ function submit(bindings: Env['Bindings'], data: Record<string, unknown>) {
     },
     body: JSON.stringify({ data }),
   }, bindings);
+}
+
+function partial(bindings: Env['Bindings'], data: Record<string, unknown>) {
+  return app().request('/api/forms/form-1/partial', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer valid-line-id-token',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ data }),
+  }, bindings);
+}
+
+/** The JSON written to friends.metadata (first bind argument of the UPDATE). */
+function metadataWrites(bind: ReturnType<typeof vi.fn>): Record<string, unknown>[] {
+  return bind.mock.calls
+    .filter((args) => typeof args[0] === 'string' && (args[0] as string).includes('"existing"'))
+    .map((args) => JSON.parse(args[0] as string) as Record<string, unknown>);
+}
+
+/** The LINE push body sent through the Harness proxy for the submit reply. */
+async function replyPushBody(): Promise<string> {
+  expect(mocks.dispatchLineProxyLocally).toHaveBeenCalledOnce();
+  const request = mocks.dispatchLineProxyLocally.mock.calls[0][0] as Request;
+  expect(request.url).toBe('http://localhost/line-api/v2/bot/message/push');
+  return request.text();
 }
 
 function savedSubmission(): Record<string, unknown> {
@@ -201,13 +229,13 @@ describe('submit with showIf', () => {
     expect(mocks.createFormSubmission).not.toHaveBeenCalled();
   });
 
-  test('answers to hidden fields sent by the client are dropped before saving and metadata merge', async () => {
+  test('answers to hidden fields are dropped before saving, metadata merge and the reply', async () => {
     const { bindings, bind } = env();
     const res = await submit(bindings, {
       name: '山田太郎',
       topic: 'AI活用',
       ai_tools: 'Claude',
-      language: 'Python', // hidden: topic is not プログラミング
+      language: 'Python-hidden', // hidden: topic is not プログラミング
     });
 
     expect(res.status).toBe(201);
@@ -216,16 +244,95 @@ describe('submit with showIf', () => {
     expect(saved).toEqual({ name: '山田太郎', topic: 'AI活用', ai_tools: 'Claude' });
 
     // save_to_metadata merge must not receive the hidden answer either.
-    const metadataWrite = bind.mock.calls.find(
-      (args) => typeof args[0] === 'string' && (args[0] as string).includes('"existing"'),
-    );
-    expect(metadataWrite).toBeDefined();
-    expect(JSON.parse(metadataWrite![0] as string)).toEqual({
+    expect(metadataWrites(bind)).toEqual([{
       existing: true,
       name: '山田太郎',
       topic: 'AI活用',
       ai_tools: 'Claude',
+    }]);
+
+    // The answer-summary reply (built from submissionData) went out and does
+    // not show the hidden answer.
+    const pushBody = await replyPushBody();
+    expect(JSON.parse(pushBody)).toMatchObject({ to: 'U-real' });
+    expect(pushBody).toContain('Claude');
+    expect(pushBody).toContain('使っているAIツール');
+    expect(pushBody).not.toContain('Python-hidden');
+    expect(pushBody).not.toContain('学びたい言語');
+  });
+
+  test('surrounding whitespace in the branching answer does not change the result', async () => {
+    const { bindings } = env();
+    const res = await submit(bindings, { name: '山田太郎', topic: '  AI活用 ', ai_tools: '' });
+    // ai_tools is shown (the trimmed topic matches) and required → 400.
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('使っているAIツール は必須項目です');
+  });
+
+  test('on a showIf form, a shown required checkbox with [] is unanswered (400); hidden ones are not required', async () => {
+    mocks.getFormById.mockResolvedValue({
+      ...baseForm,
+      fields: JSON.stringify([
+        { name: 'topic', label: '相談テーマ', type: 'radio', required: true },
+        {
+          name: 'tools',
+          label: 'ツール',
+          type: 'checkbox',
+          required: true,
+          options: ['A', 'B'],
+          showIf: { field: 'topic', in: ['AI活用'] },
+        },
+      ]),
     });
+    const { bindings } = env();
+
+    const shownEmpty = await submit(bindings, { topic: 'AI活用', tools: [] });
+    expect(shownEmpty.status).toBe(400);
+    expect(((await shownEmpty.json()) as { error: string }).error).toBe('ツール は必須項目です');
+
+    const hidden = await submit(bindings, { topic: 'プログラミング', tools: [] });
+    expect(hidden.status).toBe(201);
+    expect(savedSubmission()).toEqual({ topic: 'プログラミング' });
+  });
+
+  test('a branching answer of the wrong shape counts as unanswered', async () => {
+    const { bindings } = env();
+    // topic is a radio: an array answer cannot select a branch.
+    const res = await submit(bindings, { name: '山田太郎', topic: ['AI活用'], ai_tools: 'Claude' });
+    expect(res.status).toBe(201);
+    expect(savedSubmission()).toEqual({ name: '山田太郎', topic: ['AI活用'] });
+  });
+
+  test('x_username is never hidden, and fields that branch on it are always shown', async () => {
+    mocks.getFormById.mockResolvedValue({
+      ...baseForm,
+      fields: JSON.stringify([
+        { name: 'topic', label: '相談テーマ', type: 'radio', required: true },
+        {
+          name: 'x_username',
+          label: 'X ID',
+          type: 'text',
+          required: true,
+          showIf: { field: 'topic', in: ['never'] },
+        },
+        {
+          name: 'note',
+          label: 'メモ',
+          type: 'text',
+          required: true,
+          showIf: { field: 'x_username', in: ['nobody'] },
+        },
+      ]),
+    });
+    const { bindings } = env();
+
+    const missing = await submit(bindings, { topic: 'AI活用', note: 'n' });
+    expect(missing.status).toBe(400);
+    expect(((await missing.json()) as { error: string }).error).toBe('X ID は必須項目です');
+
+    const ok = await submit(bindings, { topic: 'AI活用', x_username: 'alice', note: 'n' });
+    expect(ok.status).toBe(201);
+    expect(savedSubmission()).toEqual({ topic: 'AI活用', x_username: 'alice', note: 'n' });
   });
 
   test('answers to hidden fields never reach the submit webhook', async () => {
@@ -292,16 +399,18 @@ describe('submit with showIf', () => {
     const plainFields = [
       { name: 'name', label: 'お名前', type: 'text', required: true },
       { name: 'memo', label: 'メモ', type: 'text' },
+      { name: 'tags', label: 'タグ', type: 'checkbox', required: true, options: ['A'] },
     ];
     mocks.getFormById.mockResolvedValue({ ...baseForm, fields: JSON.stringify(plainFields) });
     const { bindings } = env();
 
-    const missing = await submit(bindings, { name: '' });
+    const missing = await submit(bindings, { name: '', tags: ['A'] });
     expect(missing.status).toBe(400);
     expect(((await missing.json()) as { error: string }).error).toBe('お名前 は必須項目です');
 
-    // Extra keys not defined as fields are kept as before.
-    const data = { name: '山田太郎', memo: '', extra: 'kept' };
+    // Extra keys not defined as fields are kept, and a required checkbox sent
+    // as [] still passes on forms without showIf (unchanged rule).
+    const data = { name: '山田太郎', memo: '', tags: [], extra: 'kept' };
     const ok = await submit(bindings, data);
     expect(ok.status).toBe(201);
     expect(mocks.createFormSubmission).toHaveBeenCalledWith(bindings.DB, {
@@ -309,6 +418,158 @@ describe('submit with showIf', () => {
       friendId: 'friend-real',
       data: JSON.stringify(data),
     });
+  });
+});
+
+describe('partial save with showIf', () => {
+  test('answers to fields hidden at the time of the partial save never reach friend metadata', async () => {
+    const { bindings, bind } = env();
+    const res = await partial(bindings, {
+      name: '山田太郎',
+      topic: 'AI活用',
+      ai_tools: 'Claude',
+      language: 'Python-hidden',
+    });
+
+    expect(res.status).toBe(200);
+    expect(mocks.getFormById).toHaveBeenCalledWith(bindings.DB, 'form-1');
+    expect(metadataWrites(bind)).toEqual([{
+      existing: true,
+      name: '山田太郎',
+      topic: 'AI活用',
+      ai_tools: 'Claude',
+    }]);
+    // The friend id is the last bind argument of the UPDATE.
+    const update = bind.mock.calls.find((args) => args[2] === 'friend-real');
+    expect(update).toBeDefined();
+  });
+
+  test('a field whose referenced answer is not in the partial data is dropped (decided at submit)', async () => {
+    const { bindings, bind } = env();
+    const res = await partial(bindings, { name: '山田太郎', ai_tools: 'Claude', language: 'Python' });
+
+    expect(res.status).toBe(200);
+    expect(metadataWrites(bind)).toEqual([{ existing: true, name: '山田太郎' }]);
+  });
+
+  test('whitespace around the branching answer is evaluated the same as on submit', async () => {
+    const { bindings, bind } = env();
+    await partial(bindings, { topic: '  AI活用 ', ai_tools: 'Claude', language: 'Python' });
+    expect(metadataWrites(bind)).toEqual([{ existing: true, topic: '  AI活用 ', ai_tools: 'Claude' }]);
+  });
+
+  test('forms without showIf merge the partial data as before', async () => {
+    mocks.getFormById.mockResolvedValue({
+      ...baseForm,
+      fields: JSON.stringify([{ name: 'name', label: 'お名前', type: 'text' }]),
+    });
+    const { bindings, bind } = env();
+    const data = { name: '山田太郎', anything: 'kept' };
+    await partial(bindings, data);
+    expect(metadataWrites(bind)).toEqual([{ existing: true, ...data }]);
+  });
+
+  test('an unknown form id merges the partial data as before', async () => {
+    mocks.getFormById.mockResolvedValue(null);
+    const { bindings, bind } = env();
+    await partial(bindings, { language: 'Python' });
+    expect(metadataWrites(bind)).toEqual([{ existing: true, language: 'Python' }]);
+  });
+});
+
+describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
+  const invalidCases: Array<[string, unknown[], RegExp]> = [
+    [
+      'duplicate names',
+      [
+        { name: 'topic', label: 't', type: 'radio' },
+        { name: 'note', label: 'a', type: 'text', showIf: { field: 'topic', in: ['A'] } },
+        { name: 'note', label: 'b', type: 'text', showIf: { field: 'topic', in: ['B'] } },
+      ],
+      /duplicate field name "note"/,
+    ],
+    [
+      'malformed showIf',
+      [
+        { name: 'topic', label: 't', type: 'radio' },
+        { name: 'x', label: 'x', type: 'text', showIf: { field: 'topic', in: 'A' } },
+      ],
+      /invalid showIf on "x"/,
+    ],
+    [
+      'unknown target',
+      [{ name: 'x', label: 'x', type: 'text', showIf: { field: 'nope', in: ['A'] } }],
+      /unknown field "nope"/,
+    ],
+    [
+      'self reference',
+      [{ name: 'x', label: 'x', type: 'text', showIf: { field: 'x', in: ['A'] } }],
+      /refers to itself/,
+    ],
+    [
+      'cycle',
+      [
+        { name: 'a', label: 'a', type: 'text', showIf: { field: 'b', in: ['A'] } },
+        { name: 'b', label: 'b', type: 'text', showIf: { field: 'a', in: ['A'] } },
+      ],
+      /form a cycle/,
+    ],
+  ];
+
+  test.each(invalidCases)('POST rejects %s with 400', async (_label, fields, message) => {
+    const { bindings } = env();
+    const res = await app(true).request('/api/forms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'f', fields }),
+    }, bindings);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(message);
+    expect(mocks.createForm).not.toHaveBeenCalled();
+  });
+
+  test.each(invalidCases)('PUT rejects %s with 400', async (_label, fields, message) => {
+    const { bindings } = env();
+    const res = await app(true).request('/api/forms/form-1', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields }),
+    }, bindings);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(message);
+    expect(mocks.updateForm).not.toHaveBeenCalled();
+  });
+
+  test('fields without any showIf are not checked (duplicates still accepted as before)', async () => {
+    mocks.createForm.mockImplementation(async (_db, input: { fields: string }) => ({ ...baseForm, fields: input.fields }));
+    mocks.updateForm.mockImplementation(async (_db, _id, updates: { fields: string }) => ({ ...baseForm, fields: updates.fields }));
+    const fields = [
+      { name: 'a', label: 'a', type: 'text' },
+      { name: 'a', label: 'a2', type: 'text' },
+    ];
+    const { bindings } = env();
+
+    const created = await app(true).request('/api/forms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'f', fields }),
+    }, bindings);
+    expect(created.status).toBe(201);
+
+    const updated = await app(true).request('/api/forms/form-1', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields }),
+    }, bindings);
+    expect(updated.status).toBe(200);
+
+    // PUT without fields is not affected either.
+    const renamed = await app(true).request('/api/forms/form-1', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'renamed' }),
+    }, bindings);
+    expect(renamed.status).toBe(200);
   });
 });
 

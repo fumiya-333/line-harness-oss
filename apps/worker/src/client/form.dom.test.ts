@@ -1,0 +1,244 @@
+// @vitest-environment jsdom
+/**
+ * DOM tests for the LIFF form (client/form.ts) conditional display.
+ * Drives the real initForm → render → events → submit path in jsdom with
+ * `liff` and `fetch` stubbed.
+ */
+import { afterEach, describe, expect, test, vi } from 'vitest';
+
+interface FetchCall {
+  url: string;
+  body: unknown;
+}
+
+const consultationFields = [
+  { name: 'name', label: 'お名前', type: 'text', required: true },
+  { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', 'プログラミング'] },
+  {
+    name: 'ai_tools',
+    label: '使っているAIツール',
+    type: 'text',
+    required: true,
+    showIf: { field: 'topic', in: ['AI活用'] },
+  },
+  {
+    name: 'language',
+    label: '学びたい言語',
+    type: 'select',
+    required: true,
+    options: ['Python', 'JavaScript'],
+    showIf: { field: 'topic', in: ['プログラミング'] },
+  },
+];
+
+function formDef(fields: unknown[], extra: Record<string, unknown> = {}) {
+  return {
+    id: 'form-1',
+    name: '個別相談フォーム',
+    description: null,
+    fields,
+    isActive: true,
+    hideProfile: true,
+    hasSubmitWebhook: false,
+    webhookOrigin: null,
+    webhookGateId: null,
+    onSubmitMessageContent: null,
+    onSubmitWebhookFailMessage: null,
+    consultationWebinarSlug: null,
+    ...extra,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+async function mountForm(def: ReturnType<typeof formDef>) {
+  document.body.innerHTML = '<div id="app"></div>';
+  window.scrollTo = vi.fn() as unknown as typeof window.scrollTo;
+  const calls: FetchCall[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    if (url === '/api/forms/form-1') return jsonResponse({ success: true, data: def });
+    if (url.endsWith('/submit')) return jsonResponse({ success: true, data: { id: 's-1' } }, 201);
+    return jsonResponse({ success: true });
+  }));
+  vi.stubGlobal('liff', {
+    init: vi.fn(),
+    isLoggedIn: () => true,
+    login: vi.fn(),
+    getProfile: async () => ({ userId: 'U-test', displayName: 'Test' }),
+    getIDToken: () => 'id-token',
+    isInClient: () => false,
+    closeWindow: vi.fn(),
+  });
+  // form.ts keeps module-level state; load a fresh copy per test.
+  vi.resetModules();
+  const { initForm } = await import('./form.js');
+  await initForm('form-1');
+  return { calls };
+}
+
+function wrapper(name: string): HTMLElement {
+  const found = Array.from(document.querySelectorAll<HTMLElement>('[data-field-name]'))
+    .find((el) => el.dataset.fieldName === name);
+  if (!found) throw new Error(`no wrapper for ${name}`);
+  return found;
+}
+
+function chooseRadio(name: string, value: string): void {
+  const radio = Array.from(document.getElementsByName(name))
+    .find((el) => (el as HTMLInputElement).value === value) as HTMLInputElement;
+  radio.click(); // jsdom fires input + change like a real tap
+}
+
+function typeInto(name: string, value: string): void {
+  const el = document.getElementsByName(name)[0] as HTMLInputElement | HTMLSelectElement;
+  el.value = value;
+  el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+}
+
+function submitForm(id: string): void {
+  document.getElementById(id)!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+}
+
+function submitCalls(calls: FetchCall[]): FetchCall[] {
+  return calls.filter((c) => c.url === '/api/forms/form-1/submit');
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.body.innerHTML = '';
+});
+
+describe('LIFF form conditional display (single page)', () => {
+  test('switching the theme hides and shows the dependent fields', async () => {
+    await mountForm(formDef(consultationFields));
+
+    expect(wrapper('name').hidden).toBe(false);
+    expect(wrapper('topic').hidden).toBe(false);
+    expect(wrapper('ai_tools').hidden).toBe(true);
+    expect(wrapper('language').hidden).toBe(true);
+
+    chooseRadio('topic', 'AI活用');
+    expect(wrapper('ai_tools').hidden).toBe(false);
+    expect(wrapper('language').hidden).toBe(true);
+
+    chooseRadio('topic', 'プログラミング');
+    expect(wrapper('ai_tools').hidden).toBe(true);
+    expect(wrapper('language').hidden).toBe(false);
+  });
+
+  test('a hidden required field does not block submit, and its value is not sent', async () => {
+    const { calls } = await mountForm(formDef(consultationFields));
+
+    // Answer the programming branch first, then switch to AI.
+    chooseRadio('topic', 'プログラミング');
+    typeInto('language', 'Python');
+    chooseRadio('topic', 'AI活用');
+    typeInto('name', '山田太郎');
+    typeInto('ai_tools', 'Claude');
+
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+
+    expect(submitCalls(calls)[0].body).toEqual({
+      data: { name: '山田太郎', topic: 'AI活用', ai_tools: 'Claude' },
+    });
+  });
+
+  test('a shown required field still blocks submit', async () => {
+    const { calls } = await mountForm(formDef(consultationFields));
+
+    typeInto('name', '山田太郎');
+    chooseRadio('topic', 'AI活用');
+    submitForm('liff-form');
+    await Promise.resolve();
+
+    expect(submitCalls(calls)).toHaveLength(0);
+    expect(document.querySelector('.form-error-msg')?.textContent).toBe('使っているAIツール は必須項目です');
+  });
+
+  test('a previously entered value is kept when the field is shown again', async () => {
+    await mountForm(formDef(consultationFields));
+
+    chooseRadio('topic', 'プログラミング');
+    typeInto('language', 'JavaScript');
+    chooseRadio('topic', 'AI活用');
+    chooseRadio('topic', 'プログラミング');
+
+    expect(wrapper('language').hidden).toBe(false);
+    expect((document.getElementsByName('language')[0] as HTMLSelectElement).value).toBe('JavaScript');
+  });
+
+  test('a field name with quotes does not break the form', async () => {
+    const { calls } = await mountForm(formDef([
+      { name: 'topic', label: 'テーマ', type: 'radio', options: ['A', 'B'] },
+      { name: 'a"b', label: '引用符', type: 'text' },
+      { name: 'only_b', label: 'B用', type: 'text', required: true, showIf: { field: 'topic', in: ['B'] } },
+    ]));
+
+    expect(wrapper('a"b').hidden).toBe(false);
+    expect(wrapper('only_b').hidden).toBe(true);
+    typeInto('a"b', 'quoted');
+    chooseRadio('topic', 'A');
+
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+    expect(submitCalls(calls)[0].body).toEqual({ data: { topic: 'A', 'a"b': 'quoted' } });
+  });
+
+  test('forms without showIf render and submit every field as before', async () => {
+    const { calls } = await mountForm(formDef([
+      { name: 'name', label: 'お名前', type: 'text', required: true },
+      { name: 'tags', label: 'タグ', type: 'checkbox', options: ['A', 'B'] },
+      { name: 'memo', label: 'メモ', type: 'textarea' },
+    ]));
+
+    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field'));
+    expect(wrappers.map((w) => w.dataset.fieldName)).toEqual(['name', 'tags', 'memo']);
+    expect(wrappers.every((w) => !w.hidden && !w.hasAttribute('hidden'))).toBe(true);
+
+    typeInto('name', '山田太郎');
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+    expect(submitCalls(calls)[0].body).toEqual({ data: { name: '山田太郎', tags: [], memo: '' } });
+  });
+});
+
+describe('LIFF form conditional display (two-page X-Link form)', () => {
+  test('page 1 skips hidden required fields, leaves them out of the partial save, and x_username stays shown', async () => {
+    const { calls } = await mountForm(formDef([
+      { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', 'プログラミング'] },
+      {
+        name: 'language',
+        label: '学びたい言語',
+        type: 'text',
+        required: true,
+        showIf: { field: 'topic', in: ['プログラミング'] },
+      },
+      // showIf on x_username is ignored: it must always be shown.
+      { name: 'x_username', label: 'X ID', type: 'text', required: true, showIf: { field: 'topic', in: ['never'] } },
+    ], { hasSubmitWebhook: true }));
+
+    expect(document.getElementById('survey-form')).not.toBeNull();
+    expect(wrapper('x_username').hidden).toBe(false);
+
+    chooseRadio('topic', 'プログラミング');
+    typeInto('language', 'Python');
+    chooseRadio('topic', 'AI活用');
+    expect(wrapper('language').hidden).toBe(true);
+
+    submitForm('survey-form');
+    await vi.waitFor(() => expect(document.getElementById('form-page-2')!.hidden).toBe(false));
+
+    const partial = calls.filter((c) => c.url === '/api/forms/form-1/partial');
+    expect(partial).toHaveLength(1);
+    expect(partial[0].body).toEqual({ data: { topic: 'AI活用' } });
+    expect(wrapper('x_username').hidden).toBe(false);
+  });
+});
