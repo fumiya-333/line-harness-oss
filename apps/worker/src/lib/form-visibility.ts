@@ -395,9 +395,10 @@ export function fieldDefinitionError(fields: readonly unknown[]): string | null 
     if (CHOICE_TYPES.has(def.type)) {
       if (
         !Array.isArray(fieldOptions) ||
+        fieldOptions.length === 0 ||
         !fieldOptions.every((o) => typeof o === 'string' && o.trim() !== '')
       ) {
-        return `fields: "${name}" needs options that are all non-blank strings (blank answers count as unanswered when showIf is used)`;
+        return `fields: "${name}" needs at least one option, all non-blank strings (blank answers count as unanswered when showIf is used)`;
       }
     }
     if (

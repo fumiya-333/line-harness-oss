@@ -273,18 +273,39 @@ function renderField(field: FormField, wrapperAttrs = ''): string {
 
 // ========== Conditional Display (showIf) ==========
 
-// Field inputs are looked up with getElementsByName, never by putting the
-// field name into a CSS selector (a name like `a"b` would make it throw).
+// Field inputs are never looked up by putting the field name into a CSS
+// selector (a name like `a"b` would make it throw).
 type FieldInputElement = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+
+/** The form elements the fields are rendered into (one-page and two-page layouts). */
+const FIELD_CONTROLS_SELECTOR = [
+  '#liff-form input', '#liff-form select', '#liff-form textarea',
+  '#survey-form input', '#survey-form select', '#survey-form textarea',
+].join(', ');
+
+/**
+ * Elements with this name, in document order. Where showIf takes effect only
+ * the form's own input / select / textarea are searched, so other elements
+ * that carry a name attribute (e.g. <meta name="viewport"> in the page head)
+ * are never mistaken for a field. Otherwise the lookup is unchanged.
+ */
+function elementsNamed(name: string): HTMLElement[] {
+  if (state.formDef && showIfEnabled(state.formDef)) {
+    return Array.from(document.querySelectorAll<FieldInputElement>(FIELD_CONTROLS_SELECTOR)).filter(
+      (el) => el.name === name,
+    );
+  }
+  return Array.from(document.getElementsByName(name));
+}
 
 /** First element with this name (same as `[name="..."]` in document order). */
 function fieldInput(name: string): FieldInputElement | null {
-  return (document.getElementsByName(name)[0] as FieldInputElement | undefined) ?? null;
+  return (elementsNamed(name)[0] as FieldInputElement | undefined) ?? null;
 }
 
 /** Checked radio / checkbox inputs with this name (same as `input[name="..."]:checked`). */
 function checkedInputs(name: string): HTMLInputElement[] {
-  return Array.from(document.getElementsByName(name)).filter(
+  return elementsNamed(name).filter(
     (el): el is HTMLInputElement => el.tagName === 'INPUT' && (el as HTMLInputElement).checked,
   );
 }

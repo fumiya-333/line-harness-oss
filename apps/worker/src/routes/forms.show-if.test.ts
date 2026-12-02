@@ -538,6 +538,23 @@ describe('partial save (two-page X-Link forms only)', () => {
     expect(metadataWrites(bind)).toEqual([{ existing: true, ...surveyData }]);
   });
 
+  test('a stored numeric name is matched the way the page sends it (String(name))', async () => {
+    mocks.getFormById.mockResolvedValue({
+      ...baseForm,
+      fields: JSON.stringify([
+        { name: 123, label: '数値名', type: 'text' },
+        { name: 'q1', label: 'Q1', type: 'radio', options: ['A', 'B'] },
+        { name: 'x_username', label: 'X ID', type: 'text' },
+      ]),
+      on_submit_webhook_url: XLINK_WEBHOOK,
+    });
+    const { bindings, bind } = env();
+    // The page builds surveyData[field.name] → {"123": "memo"}.
+    const res = await partial(bindings, { 123: 'memo', q1: 'A', other: 'dropped' });
+    expect(res.status).toBe(200);
+    expect(metadataWrites(bind)).toEqual([{ existing: true, 123: 'memo', q1: 'A' }]);
+  });
+
   test('on a two-page form, keys that are not its fields are dropped', async () => {
     mocks.getFormById.mockResolvedValue({
       ...baseForm,
@@ -990,6 +1007,18 @@ describe('stored definitions that fail the save-time check keep showIf off (DA r
       /"x_username" must be of type "text"/,
     ],
     [
+      'a required checkbox with options: [] in a branch',
+      [
+        { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', 'プログラミング'] },
+        { name: 'tools', label: 'ツール', type: 'checkbox', required: true, options: [], showIf: { field: 'topic', in: ['AI活用'] } },
+        { name: 'note', label: 'メモ', type: 'text', required: true, showIf: { field: 'topic', in: ['プログラミング'] } },
+      ],
+      { topic: 'AI活用', tools: [] },
+      { topic: 'AI活用', tools: [], note: 'kept' },
+      'メモ は必須項目です',
+      /"tools" needs at least one option/,
+    ],
+    [
       'a blank option',
       [
         { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', ' '] },
@@ -998,7 +1027,7 @@ describe('stored definitions that fail the save-time check keep showIf off (DA r
       { topic: ' ' },
       { topic: ' ', ai_tools: 'kept' },
       'AIツール は必須項目です',
-      /"topic" needs options that are all non-blank strings/,
+      /"topic" needs at least one option, all non-blank strings/,
     ],
   ];
 

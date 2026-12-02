@@ -547,10 +547,13 @@ forms.post('/api/forms/:id/partial', async (c) => {
       );
     }
 
+    // Keys the LIFF page sends for each field: `surveyData[field.name]`, i.e.
+    // the name converted to a string (a stored numeric name 123 arrives as
+    // "123"), so compare in that same form.
     const fieldNames = new Set(
       fieldList
-        .map((f) => (f !== null && typeof f === 'object' ? (f as { name?: unknown }).name : undefined))
-        .filter((name): name is string => typeof name === 'string'),
+        .filter((f): f is { name?: unknown } => f !== null && typeof f === 'object')
+        .map((f) => String(f.name)),
     );
     // Null-prototype so a defined field literally named "__proto__" is kept as
     // a key, exactly as the previous `{ ...body.data }` spread did.

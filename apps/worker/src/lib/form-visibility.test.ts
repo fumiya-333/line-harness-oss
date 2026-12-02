@@ -397,7 +397,7 @@ describe('validateFieldConditions (save-time check)', () => {
     ['a TAB in an option', [{ name: 'a', type: 'radio', options: ['A\tB'] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /an option of "a" contains a control character/],
     ['a CR in showIf.in', [{ name: 'a', type: 'radio', options: ['A'] }, { name: 'b', showIf: { field: 'a', in: ['A\r'] } }], /a showIf.in value on "b" contains a control character/],
     ['a DEL in showIf.in', [{ name: 'a', type: 'radio', options: ['A'] }, { name: 'b', showIf: { field: 'a', in: ['A\u007f'] } }], /a showIf.in value on "b" contains a control character/],
-    ['blank option', [{ name: 'a', type: 'checkbox', options: ['A', ' '] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /"a" needs options that are all non-blank strings/],
+    ['blank option', [{ name: 'a', type: 'checkbox', options: ['A', ' '] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /"a" needs at least one option, all non-blank strings/],
     ['field not a string', [{ name: 'a' }, { name: 'b', showIf: { field: 1, in: ['x'] } }], /invalid showIf on "b"/],
     ['in not an array', [{ name: 'a' }, { name: 'b', showIf: { field: 'a', in: 'x' } }], /invalid showIf on "b"/],
     ['in with non-strings', [{ name: 'a' }, { name: 'b', showIf: { field: 'a', in: [1] } }], /invalid showIf on "b"/],
@@ -459,9 +459,12 @@ describe('fieldDefinitionError: one strict check for save time and run time', ()
     ],
     ['x_username as a radio', [...ok, { name: 'x_username', label: 'X', type: 'radio', options: ['a'] }], /"x_username" must be of type "text"/],
     ['x_username as a checkbox', [...ok, { name: 'x_username', label: 'X', type: 'checkbox', options: ['a'] }], /"x_username" must be of type "text"/],
-    ['a radio without options', [...ok, { name: 'r', label: 'r', type: 'radio' }], /"r" needs options that are all non-blank strings/],
-    ['a select with a blank option', [...ok, { name: 's', label: 's', type: 'select', options: ['A', '  '] }], /"s" needs options/],
-    ['a checkbox with a non-string option', [...ok, { name: 'c', label: 'c', type: 'checkbox', options: ['A', 1] }], /"c" needs options/],
+    ['a radio without options', [...ok, { name: 'r', label: 'r', type: 'radio' }], /"r" needs at least one option, all non-blank strings/],
+    ['a radio with options: []', [...ok, { name: 'r0', label: 'r', type: 'radio', options: [] }], /"r0" needs at least one option/],
+    ['an optional checkbox with options: []', [...ok, { name: 'c0', label: 'c', type: 'checkbox', options: [] }], /"c0" needs at least one option/],
+    ['a required select with options: []', [...ok, { name: 's0', label: 's', type: 'select', required: true, options: [] }], /"s0" needs at least one option/],
+    ['a select with a blank option', [...ok, { name: 's', label: 's', type: 'select', options: ['A', '  '] }], /"s" needs at least one option/],
+    ['a checkbox with a non-string option', [...ok, { name: 'c', label: 'c', type: 'checkbox', options: ['A', 1] }], /"c" needs at least one option/],
   ])('rejects %s, at save time and at run time', (_label, fields, message) => {
     expect(fieldDefinitionError(fields as unknown[])).toMatch(message);
     expect(validateFieldConditions(fields, { hasSubmitWebhook: false })).toMatch(message);

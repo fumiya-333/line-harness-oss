@@ -5,6 +5,8 @@
  * `liff` and `fetch` stubbed.
  */
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { conditionsEnabled, evaluateFormVisibility } from '../lib/form-visibility.js';
 import { LEGACY_RENDER_FORMS } from './__fixtures__/legacy-render-forms.js';
 import { LEGACY_RENDER_9C089F1 } from './__fixtures__/legacy-render-9c089f1.js';
@@ -109,6 +111,18 @@ async function mountForm(
 }
 
 /**
+ * Form controls with this name inside #app (like a person would use them):
+ * never <meta name="..."> or other elements in the page head.
+ */
+function controlsNamed(name: string): Array<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement> {
+  return Array.from(
+    document.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+      '#app input, #app select, #app textarea',
+    ),
+  ).filter((el) => el.name === name);
+}
+
+/**
  * The `.form-field` wrapper of a field. With showIf it carries
  * data-field-name; without (9c089f1 markup) it is found through the input.
  */
@@ -116,19 +130,19 @@ function wrapper(name: string): HTMLElement {
   const found =
     Array.from(document.querySelectorAll<HTMLElement>('[data-field-name]'))
       .find((el) => el.dataset.fieldName === name) ??
-    (document.getElementsByName(name)[0]?.closest('.form-field') as HTMLElement | null);
+    (controlsNamed(name)[0]?.closest('.form-field') as HTMLElement | null);
   if (!found) throw new Error(`no wrapper for ${name}`);
   return found;
 }
 
 function chooseRadio(name: string, value: string): void {
-  const radio = Array.from(document.getElementsByName(name))
+  const radio = Array.from(controlsNamed(name))
     .find((el) => (el as HTMLInputElement).value === value) as HTMLInputElement;
   radio.click(); // jsdom fires input + change like a real tap
 }
 
 function typeInto(name: string, value: string): void {
-  const el = document.getElementsByName(name)[0] as HTMLInputElement | HTMLSelectElement;
+  const el = controlsNamed(name)[0] as HTMLInputElement | HTMLSelectElement;
   el.value = value;
   el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
 }
@@ -214,7 +228,7 @@ describe('LIFF form conditional display (single page)', () => {
     chooseRadio('topic', 'プログラミング');
 
     expect(wrapper('language').hidden).toBe(false);
-    expect((document.getElementsByName('language')[0] as HTMLSelectElement).value).toBe('JavaScript');
+    expect((controlsNamed('language')[0] as HTMLSelectElement).value).toBe('JavaScript');
   });
 
   test('a field name with quotes does not break the form', async () => {
@@ -368,7 +382,7 @@ describe('the screen follows only the server flag', () => {
     expect(def.showIfEnabled).toBe(false);
     await mountForm(def);
     expect(wrapper('ai').hidden).toBe(false);
-    (document.getElementsByName('topic')[1] as HTMLInputElement).click();
+    (controlsNamed('topic')[1] as HTMLInputElement).click();
     expect(wrapper('ai').hidden).toBe(false);
   });
 });
@@ -420,7 +434,7 @@ describe('payloads are unchanged from before showIf when showIf is off (9c089f1)
 
     // Page 2: enter the X ID; leaving the field verifies it against X Harness.
     typeInto('x_username', 'alice');
-    document.getElementsByName('x_username')[0].dispatchEvent(new Event('blur'));
+    controlsNamed('x_username')[0].dispatchEvent(new Event('blur'));
     await vi.waitFor(() => expect(calls.some((c) => c.url.includes('/verify?username=alice'))).toBe(true));
     await new Promise((r) => setTimeout(r, 0));
 
@@ -514,7 +528,52 @@ describe('formVersion on the screen', () => {
     typeInto('ai_tools', 'Claude');
     submitForm('liff-form');
     await vi.waitFor(() => expect(document.querySelector('.form-error-msg')?.textContent).toBe(CHANGED));
-    expect((document.getElementsByName('ai_tools')[0] as HTMLInputElement).value).toBe('Claude');
+    expect((controlsNamed('ai_tools')[0] as HTMLInputElement).value).toBe('Claude');
     expect((document.getElementById('submitBtn') as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
+describe('the real page head (index.html) does not interfere with field lookup', () => {
+  // apps/worker/index.html puts <meta name="viewport"> (and others) in <head>.
+  const realHead = (() => {
+    const html = readFileSync(join(process.cwd(), 'index.html'), 'utf8');
+    return html.slice(html.indexOf('<head>') + '<head>'.length, html.indexOf('</head>'));
+  })();
+
+  afterEach(() => {
+    document.head.innerHTML = '';
+  });
+
+  test('a field named "viewport" opens its branch and is submitted (showIf on)', async () => {
+    document.head.innerHTML = realHead;
+    expect(document.querySelector('meta[name="viewport"]')).not.toBeNull();
+
+    const def = formDef([
+      { name: 'viewport', label: 'テーマ', type: 'text', required: true },
+      { name: 'ai', label: 'AIの詳細', type: 'text', required: true, showIf: { field: 'viewport', in: ['AI活用'] } },
+    ]);
+    expect(def.showIfEnabled).toBe(true);
+    const { calls } = await mountForm(def);
+
+    expect(wrapper('ai').hidden).toBe(true);
+    typeInto('viewport', 'AI活用');
+    expect(wrapper('ai').hidden).toBe(false);
+
+    // Required check reads the real input, not the meta element.
+    typeInto('ai', 'Claude');
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+    expect((submitCalls(calls)[0].body as { data: unknown }).data).toEqual({ viewport: 'AI活用', ai: 'Claude' });
+  });
+
+  test('with showIf off the page behaves as 9c089f1 (lookup unchanged)', async () => {
+    document.head.innerHTML = realHead;
+    const def = formDef([{ name: 'memo', label: 'メモ', type: 'text', required: true }]);
+    expect(def.showIfEnabled).toBe(false);
+    const { calls } = await mountForm(def);
+    typeInto('memo', 'x');
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+    expect(submitCalls(calls)[0].raw).toBe('{"data":{"memo":"x"}}');
   });
 });
