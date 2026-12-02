@@ -4,6 +4,7 @@ import {
   conditionsEnabled,
   duplicateFieldNames,
   evaluateFormVisibility,
+  fieldDefinitionError,
   formHasConditions,
   normalizeAnswer,
   normalizeNewlines,
@@ -22,6 +23,7 @@ const consultationFields = [
     name: 'language',
     label: '言語',
     type: 'select',
+    options: ['Python', 'JavaScript'],
     showIf: { field: 'topic', in: ['プログラミング'] },
   },
 ];
@@ -79,8 +81,8 @@ describe('evaluateFormVisibility', () => {
 
   test('chains: a field depending on a hidden field is hidden even if its own answer matches', () => {
     const fields = [
-      { name: 'topic', type: 'radio' },
-      { name: 'level', type: 'radio', showIf: { field: 'topic', in: ['プログラミング'] } },
+      { name: 'topic', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
+      { name: 'level', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'], showIf: { field: 'topic', in: ['プログラミング'] } },
       { name: 'advanced', type: 'text', showIf: { field: 'level', in: ['上級'] } },
     ];
     // level is hidden (topic does not match), so advanced is hidden despite level=上級.
@@ -95,8 +97,8 @@ describe('evaluateFormVisibility', () => {
   test('chains regardless of field order', () => {
     const fields = [
       { name: 'advanced', type: 'text', showIf: { field: 'level', in: ['上級'] } },
-      { name: 'level', type: 'radio', showIf: { field: 'topic', in: ['プログラミング'] } },
-      { name: 'topic', type: 'radio' },
+      { name: 'level', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'], showIf: { field: 'topic', in: ['プログラミング'] } },
+      { name: 'topic', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
     ];
     expect(evaluateFormVisibility(fields, { topic: 'AI活用', level: '上級' }).visible)
       .toEqual([false, false, true]);
@@ -104,7 +106,7 @@ describe('evaluateFormVisibility', () => {
 
   test('malformed showIf fails open (field is shown)', () => {
     const fields = [
-      { name: 'topic', type: 'radio' },
+      { name: 'topic', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
       { name: 'a', type: 'text', showIf: { field: 1, in: ['x'] } },
       { name: 'b', type: 'text', showIf: { field: 'topic', in: 'AI活用' } },
       { name: 'c', type: 'text', showIf: 'topic' },
@@ -115,7 +117,7 @@ describe('evaluateFormVisibility', () => {
 
   test('showIf pointing at a field that does not exist fails open', () => {
     const fields = [
-      { name: 'topic', type: 'radio' },
+      { name: 'topic', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
       { name: 'a', type: 'text', showIf: { field: 'no_such_field', in: ['x'] } },
     ];
     const result = evaluateFormVisibility(fields, { no_such_field: 'y' });
@@ -163,7 +165,7 @@ describe('evaluateFormVisibility', () => {
 
   test('a name is listed as hidden only when every field with that name is hidden', () => {
     const fields = [
-      { name: 'topic', type: 'radio' },
+      { name: 'topic', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
       { name: 'note', type: 'text', showIf: { field: 'topic', in: ['A'] } },
       { name: 'note', type: 'text', showIf: { field: 'topic', in: ['B'] } },
     ];
@@ -192,7 +194,7 @@ describe('answer normalization (same rule for client and submit)', () => {
     expect(normalizeAnswer('number', 5)).toBeNull();
 
     const radioParent = [
-      { name: 'topic', type: 'radio' },
+      { name: 'topic', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
       { name: 'x', type: 'text', showIf: { field: 'topic', in: ['AI活用'] } },
     ];
     expect(evaluateFormVisibility(radioParent, { topic: ['AI活用'] }).visible).toEqual([true, false]);
@@ -216,7 +218,7 @@ describe('answer normalization (same rule for client and submit)', () => {
 
   test('in: [""] matches unanswered, whether missing, empty, blank or []', () => {
     const fields = [
-      { name: 'topic', type: 'radio' },
+      { name: 'topic', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
       { name: 'tags', type: 'checkbox' },
       { name: 'a', type: 'text', showIf: { field: 'topic', in: [''] } },
       { name: 'b', type: 'text', showIf: { field: 'tags', in: [''] } },
@@ -251,8 +253,8 @@ describe('scope: showIf only on one-page forms (no webhook, no webinar CTA)', ()
       { name: 'ai_tools', label: '2つ目', type: 'text', showIf: { field: 'topic', in: ['プログラミング'] } },
     ];
     expect(conditionsEnabled(dup, none)).toBe(false);
-    // Fields without a string name do not count as duplicates.
-    expect(conditionsEnabled([...consultationFields, { label: 'a' }, { label: 'b' }], none)).toBe(true);
+    // A field without a string name also fails the single definition check.
+    expect(conditionsEnabled([...consultationFields, { label: 'a' }], none)).toBe(false);
   });
 
   test('duplicateFieldNames lists each repeated string name once', () => {
@@ -269,7 +271,7 @@ describe('scope: showIf only on one-page forms (no webhook, no webinar CTA)', ()
 
   test('x_username is an ordinary field: it follows showIf and can be branched on', () => {
     const fields = [
-      { name: 'topic', type: 'radio' },
+      { name: 'topic', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
       { name: 'x_username', type: 'text', showIf: { field: 'topic', in: ['プログラミング'] } },
       { name: 'note', type: 'text', showIf: { field: 'x_username', in: ['alice'] } },
     ];
@@ -341,7 +343,7 @@ describe('validateFieldConditions (save-time check)', () => {
 
   test('names without control characters (including U+0080 and non-ASCII) are fine', () => {
     expect(validateFieldConditions([
-      { name: 'テーマ', type: 'radio' },
+      { name: 'テーマ', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
       { name: 'a b\u0080', type: 'text', showIf: { field: 'テーマ', in: ['x'] } },
     ], noWebhook)).toBeNull();
   });
@@ -378,7 +380,7 @@ describe('validateFieldConditions (save-time check)', () => {
     [
       'duplicate names',
       [
-        { name: 'topic', type: 'radio' },
+        { name: 'topic', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
         { name: 'note', type: 'text', showIf: { field: 'topic', in: ['A'] } },
         { name: 'note', type: 'text', showIf: { field: 'topic', in: ['B'] } },
       ],
@@ -395,7 +397,7 @@ describe('validateFieldConditions (save-time check)', () => {
     ['a TAB in an option', [{ name: 'a', type: 'radio', options: ['A\tB'] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /an option of "a" contains a control character/],
     ['a CR in showIf.in', [{ name: 'a', type: 'radio', options: ['A'] }, { name: 'b', showIf: { field: 'a', in: ['A\r'] } }], /a showIf.in value on "b" contains a control character/],
     ['a DEL in showIf.in', [{ name: 'a', type: 'radio', options: ['A'] }, { name: 'b', showIf: { field: 'a', in: ['A\u007f'] } }], /a showIf.in value on "b" contains a control character/],
-    ['blank option', [{ name: 'a', type: 'checkbox', options: ['A', ' '] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /"a" has a blank option/],
+    ['blank option', [{ name: 'a', type: 'checkbox', options: ['A', ' '] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /"a" needs options that are all non-blank strings/],
     ['field not a string', [{ name: 'a' }, { name: 'b', showIf: { field: 1, in: ['x'] } }], /invalid showIf on "b"/],
     ['in not an array', [{ name: 'a' }, { name: 'b', showIf: { field: 'a', in: 'x' } }], /invalid showIf on "b"/],
     ['in with non-strings', [{ name: 'a' }, { name: 'b', showIf: { field: 'a', in: [1] } }], /invalid showIf on "b"/],
@@ -437,6 +439,40 @@ describe('line breaks (HTML turns CR in attribute values into LF)', () => {
   });
 });
 
+describe('fieldDefinitionError: one strict check for save time and run time', () => {
+  const ok = consultationFields;
+
+  test('a definition that can be saved today passes', () => {
+    expect(fieldDefinitionError(ok)).toBeNull();
+    expect(conditionsEnabled(ok, { hasSubmitWebhook: false, usedByWebinar: false })).toBe(true);
+  });
+
+  test.each([
+    ['a field without a name', [...ok, { label: '備考', type: 'text' }], /field #4 has no name/],
+    ['an empty name', [...ok, { name: '', label: '空', type: 'text' }], /field #4 has no name/],
+    ['a non-string name', [...ok, { name: 5, label: '数', type: 'text' }], /field #4 has no name/],
+    ['a non-object field', [...ok, 'junk'], /field #4 has no name/],
+    [
+      'a nameless field next to name "undefined"',
+      [...ok, { label: '無名', type: 'text' }, { name: 'undefined', label: 'u', type: 'text', showIf: { field: 'topic', in: ['AI活用'] } }],
+      /field #4 has no name/,
+    ],
+    ['x_username as a radio', [...ok, { name: 'x_username', label: 'X', type: 'radio', options: ['a'] }], /"x_username" must be of type "text"/],
+    ['x_username as a checkbox', [...ok, { name: 'x_username', label: 'X', type: 'checkbox', options: ['a'] }], /"x_username" must be of type "text"/],
+    ['a radio without options', [...ok, { name: 'r', label: 'r', type: 'radio' }], /"r" needs options that are all non-blank strings/],
+    ['a select with a blank option', [...ok, { name: 's', label: 's', type: 'select', options: ['A', '  '] }], /"s" needs options/],
+    ['a checkbox with a non-string option', [...ok, { name: 'c', label: 'c', type: 'checkbox', options: ['A', 1] }], /"c" needs options/],
+  ])('rejects %s, at save time and at run time', (_label, fields, message) => {
+    expect(fieldDefinitionError(fields as unknown[])).toMatch(message);
+    expect(validateFieldConditions(fields, { hasSubmitWebhook: false })).toMatch(message);
+    expect(conditionsEnabled(fields as unknown[], { hasSubmitWebhook: false, usedByWebinar: false })).toBe(false);
+  });
+
+  test('x_username as text is fine', () => {
+    expect(fieldDefinitionError([...ok, { name: 'x_username', label: 'X', type: 'text' }])).toBeNull();
+  });
+});
+
 describe('validateAnswerOptions (submit-time check on showIf forms)', () => {
   const fields = [
     { name: 'topic', type: 'radio', options: ['AI活用', 'プログラミング'] },
@@ -469,7 +505,7 @@ describe('validateAnswerOptions (submit-time check on showIf forms)', () => {
 
 describe('validateAnswerShapes (submit-time check on showIf forms)', () => {
   const fields = [
-    { name: 'topic', type: 'radio' },
+    { name: 'topic', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
     { name: 'tags', type: 'checkbox' },
     { name: 'memo', type: 'textarea' },
   ];
@@ -512,7 +548,7 @@ describe('fields without a string name', () => {
   test('are never conditional and cannot be referred to', () => {
     const fields = [
       { label: '備考', type: 'text', showIf: { field: 'topic', in: ['x'] } }, // no name
-      { name: 'topic', type: 'radio' },
+      { name: 'topic', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
       { name: 'b', type: 'text', showIf: { field: 'undefined', in: [''] } },
     ];
     const result = evaluateFormVisibility(fields, {});

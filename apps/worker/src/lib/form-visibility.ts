@@ -122,9 +122,10 @@ export function conditionsEnabled(
     !state.hasSubmitWebhook &&
     !state.usedByWebinar &&
     formHasConditions(fields) &&
-    // Same-named fields cannot be told apart on screen or in the answers
-    // (definitions saved by an older worker may have them): showIf stays off.
-    duplicateFieldNames(fields).length === 0
+    // The whole definition must pass the same strict check as a save
+    // (definitions saved by an older worker or written to the DB directly
+    // may not): otherwise showIf stays off and the form behaves as 9c089f1.
+    fieldDefinitionError(fields) === null
   );
 }
 
@@ -352,15 +353,30 @@ export function validateFieldConditions(
   options: { hasSubmitWebhook: boolean },
 ): string | null {
   if (!Array.isArray(fields) || !formHasConditions(fields)) return null;
-
   if (options.hasSubmitWebhook) {
     return 'fields: showIf cannot be used on a form with a submit webhook (onSubmitWebhookUrl)';
   }
+  return fieldDefinitionError(fields);
+}
 
+const CHOICE_TYPES: ReadonlySet<unknown> = new Set(['radio', 'select', 'checkbox']);
+
+/**
+ * The single strict check of a definition that uses showIf. The save-time
+ * validation (400) and the run-time decision (conditionsEnabled) both use it,
+ * so showIf only ever takes effect on a definition that could have been
+ * saved through the API today. Returns the first problem, or null.
+ * Messages name fields only (never answers, option texts or secrets), so
+ * they can be logged.
+ */
+export function fieldDefinitionError(fields: readonly unknown[]): string | null {
   const names = new Set<string>();
-  for (const field of fields) {
+  for (const [index, field] of fields.entries()) {
+    const def = asObject(field);
     const name = fieldName(field);
-    if (name === null) continue;
+    if (def === null || name === null || name === '') {
+      return `fields: field #${index + 1} has no name (every field needs a non-empty string name when showIf is used)`;
+    }
     // eslint-disable-next-line no-control-regex
     if (/[\u0000-\u001F\u007F]/.test(name)) {
       return `fields: field name ${JSON.stringify(name)} contains a control character (HTML rewrites them, so the field could not be found on screen)`;
@@ -372,7 +388,18 @@ export function validateFieldConditions(
       return `fields: duplicate field name "${name}" (names must be unique when showIf is used)`;
     }
     names.add(name);
-    const fieldOptions = asObject(field)!.options;
+    if (name === 'x_username' && def.type !== 'text') {
+      return 'fields: "x_username" must be of type "text" (the LIFF form always renders it as a text input)';
+    }
+    const fieldOptions = def.options;
+    if (CHOICE_TYPES.has(def.type)) {
+      if (
+        !Array.isArray(fieldOptions) ||
+        !fieldOptions.every((o) => typeof o === 'string' && o.trim() !== '')
+      ) {
+        return `fields: "${name}" needs options that are all non-blank strings (blank answers count as unanswered when showIf is used)`;
+      }
+    }
     if (
       Array.isArray(fieldOptions) &&
       fieldOptions.some((o) => typeof o === 'string' && o.trim() === '')
@@ -390,7 +417,7 @@ export function validateFieldConditions(
   const parentOf = new Map<string, string>();
   for (const field of fields) {
     if (!hasShowIfKey(field)) continue;
-    const label = fieldName(field) ?? '(unnamed)';
+    const label = fieldName(field)!;
     const condition = parseShowIf(asObject(field)!.showIf);
     if (!condition) {
       return `fields: invalid showIf on "${label}" (expected { field: string, in: string[] })`;
@@ -404,8 +431,7 @@ export function validateFieldConditions(
     if (condition.in.some((v) => CONTROL_EXCEPT_LF.test(v))) {
       return `fields: a showIf.in value on "${label}" contains a control character (only LF line breaks are allowed)`;
     }
-    const name = fieldName(field);
-    if (name !== null) parentOf.set(name, condition.field);
+    parentOf.set(label, condition.field);
   }
 
   // Linear cycle check: every name is walked at most once overall.

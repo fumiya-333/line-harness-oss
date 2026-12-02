@@ -13,6 +13,7 @@
 import {
   evaluateFormVisibility,
   formFieldWrapperAttrs,
+  normalizeAnswer,
   type FormFieldShowIf,
 } from '../lib/form-visibility.js';
 
@@ -1060,8 +1061,18 @@ function validateForm(): string | null {
   if (!formDef) return null;
   const hidden = hiddenFieldNames();
 
+  const useServerRule = showIfEnabled(formDef);
+
   for (const field of formDef.fields) {
     if (!field.required || hidden.has(field.name)) continue;
+
+    // With showIf, "unanswered" is decided exactly as on the server
+    // (normalizeAnswer: blank strings, blank-only checkbox values, line
+    // breaks), so a request the server would refuse is stopped here.
+    if (useServerRule) {
+      if (normalizeAnswer(field.type, readFieldAnswer(field)) === null) return `${field.label} は必須項目です`;
+      continue;
+    }
 
     if (field.type === 'checkbox') {
       if (checkedInputs(field.name).length === 0) return `${field.label} は必須項目です`;

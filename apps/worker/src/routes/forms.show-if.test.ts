@@ -316,23 +316,24 @@ describe('submit with showIf', () => {
     expect(((await cb.json()) as { error: string }).error).toMatch(/tools: "Z" is not one of the options/);
   });
 
-  test('an option and showIf.in stored with CR match what the browser sends (LF)', async () => {
-    mocks.getFormById.mockResolvedValue({
-      ...baseForm,
-      fields: JSON.stringify([
-        { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI\r活用', 'その他'] },
-        { name: 'ai_tools', label: 'AIツール', type: 'text', required: true, showIf: { field: 'topic', in: ['AI\r活用'] } },
-      ]),
-    });
+  test('a stored option or showIf.in with CR fails the definition check: showIf off, 9c089f1 behaviour', async () => {
+    const fields = [
+      { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI\r活用', 'その他'] },
+      { name: 'ai_tools', label: 'AIツール', type: 'text', required: true, showIf: { field: 'topic', in: ['AI\r活用'] } },
+    ];
+    mocks.getFormById.mockResolvedValue({ ...baseForm, fields: JSON.stringify(fields) });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { bindings } = env();
-    // The browser reads value="AI\r活用" as "AI\n活用".
-    const missing = await submit(bindings, { topic: 'AI\n活用' });
+    expect(await currentFormVersion(bindings)).toMatch(/^v2:0:/);
+
+    // ai_tools is required whatever the topic, and nothing is dropped.
+    const missing = await submit(bindings, { topic: 'その他' }, null);
     expect(missing.status).toBe(400);
     expect(((await missing.json()) as { error: string }).error).toBe('AIツール は必須項目です');
-
-    const ok = await submit(bindings, { topic: 'AI\n活用', ai_tools: 'Claude' });
+    const ok = await submit(bindings, { topic: 'その他', ai_tools: 'x' }, null);
     expect(ok.status).toBe(201);
-    expect(savedSubmission()).toEqual({ topic: 'AI\n活用', ai_tools: 'Claude' });
+    expect(savedSubmission()).toEqual({ topic: 'その他', ai_tools: 'x' });
+    warn.mockRestore();
   });
 
   test('on a showIf form, a shown required checkbox with [] is unanswered (400); hidden ones are not required', async () => {
@@ -590,7 +591,7 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
     [
       'duplicate names',
       [
-        { name: 'topic', label: 't', type: 'radio' },
+        { name: 'topic', label: 't', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
         { name: 'note', label: 'a', type: 'text', showIf: { field: 'topic', in: ['A'] } },
         { name: 'note', label: 'b', type: 'text', showIf: { field: 'topic', in: ['B'] } },
       ],
@@ -599,7 +600,7 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
     [
       'malformed showIf',
       [
-        { name: 'topic', label: 't', type: 'radio' },
+        { name: 'topic', label: 't', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
         { name: 'x', label: 'x', type: 'text', showIf: { field: 'topic', in: 'A' } },
       ],
       /invalid showIf on "x"/,
@@ -625,7 +626,7 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
     [
       'a control character in a name',
       [
-        { name: 'topic', label: 't', type: 'radio' },
+        { name: 'topic', label: 't', type: 'radio', options: ['A', 'B', 'AI活用', 'プログラミング', 'x'] },
         { name: 'a\rb', label: 'x', type: 'text', showIf: { field: 'topic', in: ['A'] } },
       ],
       /contains a control character/,
@@ -948,7 +949,7 @@ describe('duplicate field names turn showIf off at run time (definitions saved e
     expect(mocks.isFormUsedByWebinar).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0][0]).toBe(
-      '[forms] showIf disabled for form form-1: duplicate field names ["detail"]; fix the form definition',
+      '[forms] showIf disabled for form form-1: fields: duplicate field name "detail" (names must be unique when showIf is used); fix the form definition',
     );
 
     // Submit (no mark, like the webinar player or a 9c089f1 screen): every
@@ -960,6 +961,85 @@ describe('duplicate field names turn showIf off at run time (definitions saved e
     // The warning only carries the form id and field names, never answers.
     expect(warn.mock.calls.flat().join(' ')).not.toContain('共通の答え');
     warn.mockRestore();
+  });
+});
+
+describe('stored definitions that fail the save-time check keep showIf off (DA round 7)', () => {
+  const cases: Array<[string, unknown[], Record<string, unknown>, Record<string, unknown>, string, RegExp]> = [
+    [
+      'a nameless field next to name "undefined"',
+      [
+        { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', 'プログラミング'] },
+        { label: '名前なし', type: 'text' },
+        { name: 'undefined', label: '詳細', type: 'text', required: true, showIf: { field: 'topic', in: ['プログラミング'] } },
+      ],
+      { topic: 'AI活用' },
+      { topic: 'AI活用', undefined: 'kept' },
+      '詳細 は必須項目です',
+      /field #2 has no name/,
+    ],
+    [
+      'x_username as a radio',
+      [
+        { name: 'x_username', label: 'X ID', type: 'radio', required: true, options: ['alice', 'bob'] },
+        { name: 'note', label: 'メモ', type: 'text', required: true, showIf: { field: 'x_username', in: ['alice'] } },
+      ],
+      { x_username: 'bob' },
+      { x_username: 'bob', note: 'kept' },
+      'メモ は必須項目です',
+      /"x_username" must be of type "text"/,
+    ],
+    [
+      'a blank option',
+      [
+        { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', ' '] },
+        { name: 'ai_tools', label: 'AIツール', type: 'text', required: true, showIf: { field: 'topic', in: ['AI活用'] } },
+      ],
+      { topic: ' ' },
+      { topic: ' ', ai_tools: 'kept' },
+      'AIツール は必須項目です',
+      /"topic" needs options that are all non-blank strings/,
+    ],
+  ];
+
+  test.each(cases)('%s: GET says off with one warning; submit behaves as 9c089f1', async (
+    _label, fields, partialAnswers, fullAnswers, requiredError, warning,
+  ) => {
+    mocks.getFormById.mockResolvedValue({ ...baseForm, fields: JSON.stringify(fields) });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { bindings } = env();
+
+    const res = await app().request('/api/forms/form-1', {}, bindings);
+    const data = ((await res.json()) as { data: { showIfEnabled: boolean; formVersion: string } }).data;
+    expect(data.showIfEnabled).toBe(false);
+    expect(data.formVersion).toMatch(/^v2:0:/);
+    expect(mocks.isFormUsedByWebinar).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toMatch(/^\[forms\] showIf disabled for form form-1: /);
+    expect(String(warn.mock.calls[0][0])).toMatch(warning);
+
+    // Every required field is required (no branch hides anything)…
+    const missing = await submit(bindings, partialAnswers, null);
+    expect(missing.status).toBe(400);
+    expect(((await missing.json()) as { error: string }).error).toBe(requiredError);
+    // …and nothing is dropped, no mark needed (as in 9c089f1).
+    const ok = await submit(bindings, fullAnswers, null);
+    expect(ok.status).toBe(201);
+    expect(savedSubmission()).toEqual(fullAnswers);
+    // The warnings never contain answers.
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('kept');
+    warn.mockRestore();
+  });
+
+  test.each(cases)('%s: the save-time check refuses it (400)', async (_label, fields, _a, _b, _c, warning) => {
+    const { bindings } = env();
+    const res = await app(true).request('/api/forms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'f', fields }),
+    }, bindings);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(warning);
   });
 });
 

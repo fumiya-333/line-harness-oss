@@ -5,7 +5,7 @@
  * `liff` and `fetch` stubbed.
  */
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { evaluateFormVisibility } from '../lib/form-visibility.js';
+import { conditionsEnabled, evaluateFormVisibility } from '../lib/form-visibility.js';
 import { LEGACY_RENDER_FORMS } from './__fixtures__/legacy-render-forms.js';
 import { LEGACY_RENDER_9C089F1 } from './__fixtures__/legacy-render-9c089f1.js';
 
@@ -42,11 +42,13 @@ const consultationFields = [
  * tests override it to play other server decisions.
  */
 function formDef(fields: unknown[], extra: Record<string, unknown> = {}) {
-  const hasShowIf = fields.some(
-    (f) => f !== null && typeof f === 'object' && (f as { showIf?: unknown }).showIf != null,
-  );
   return {
-    showIfEnabled: hasShowIf && !extra.hasSubmitWebhook,
+    // Exactly what the server would send (same conditionsEnabled; no webinar
+    // CTAs in these tests).
+    showIfEnabled: conditionsEnabled(fields, {
+      hasSubmitWebhook: Boolean(extra.hasSubmitWebhook),
+      usedByWebinar: false,
+    }),
     id: 'form-1',
     name: '個別相談フォーム',
     description: null,
@@ -192,6 +194,17 @@ describe('LIFF form conditional display (single page)', () => {
     expect(document.querySelector('.form-error-msg')?.textContent).toBe('使っているAIツール は必須項目です');
   });
 
+  test('with showIf on, the screen decides "unanswered" like the server (blank text blocks submit)', async () => {
+    const { calls } = await mountForm(formDef(consultationFields));
+    typeInto('name', '山田太郎');
+    chooseRadio('topic', 'AI活用');
+    typeInto('ai_tools', ' \n\t ');
+    submitForm('liff-form');
+    await Promise.resolve();
+    expect(submitCalls(calls)).toHaveLength(0);
+    expect(document.querySelector('.form-error-msg')?.textContent).toBe('使っているAIツール は必須項目です');
+  });
+
   test('a previously entered value is kept when the field is shown again', async () => {
     await mountForm(formDef(consultationFields));
 
@@ -291,26 +304,23 @@ describe('LIFF form conditional display: scope', () => {
     expect(partial[0].body).toEqual({ data: { topic: 'AI活用', language: 'Python' } });
   });
 
-  test('a field named __proto__ gives the same visibility on screen and in the submitted data', async () => {
+  test('a field named __proto__ fails the definition check: showIf off, payload as in 9c089f1', async () => {
     const fields = [
       { name: '__proto__', label: 'P', type: 'text' },
       { name: 'dep', label: '依存', type: 'text', required: true, showIf: { field: '__proto__', in: ['A'] } },
     ];
-    const { calls } = await mountForm(formDef(fields));
+    const def = formDef(fields);
+    expect(def.showIfEnabled).toBe(false); // reserved name → the server keeps showIf off
+    const { calls } = await mountForm(def);
 
-    expect(wrapper('dep').hidden).toBe(true);
-    typeInto('__proto__', 'A');
     expect(wrapper('dep').hidden).toBe(false);
+    typeInto('__proto__', 'A');
     typeInto('dep', 'shown');
-
     submitForm('liff-form');
     await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
-    const sent = (submitCalls(calls)[0].body as { data: Record<string, unknown> }).data;
-    expect(Object.prototype.hasOwnProperty.call(sent, '__proto__')).toBe(true);
-    expect(sent.__proto__).toBe('A');
-    expect(sent.dep).toBe('shown');
-    // The server evaluates the parsed payload the same way: dep stays visible.
-    expect(evaluateFormVisibility(fields, sent).visible).toEqual([true, true]);
+    // Plain object as in 9c089f1: the string-valued __proto__ key is not sent.
+    expect(submitCalls(calls)[0].raw).toBe('{"data":{"dep":"shown"}}');
+    expect(evaluateFormVisibility(fields, { dep: 'shown' }).visible).toEqual([true, false]);
   });
 });
 
@@ -350,15 +360,15 @@ describe('the screen follows only the server flag', () => {
     expect(wrapper('language').hidden).toBe(false);
   });
 
-  test('an option written with CR still opens its branch (the browser reads it as LF)', async () => {
-    await mountForm(formDef([
+  test('an option written with CR fails the definition check: every field is shown (showIf off)', async () => {
+    const def = formDef([
       { name: 'topic', label: 'テーマ', type: 'radio', options: ['AI\r活用', 'その他'] },
       { name: 'ai', label: 'AI', type: 'text', showIf: { field: 'topic', in: ['AI\r活用'] } },
-    ]));
-    expect(wrapper('ai').hidden).toBe(true);
-    const radio = document.getElementsByName('topic')[0] as HTMLInputElement;
-    expect(radio.value).toBe('AI\n活用'); // HTML turned the CR into LF
-    radio.click();
+    ]);
+    expect(def.showIfEnabled).toBe(false);
+    await mountForm(def);
+    expect(wrapper('ai').hidden).toBe(false);
+    (document.getElementsByName('topic')[1] as HTMLInputElement).click();
     expect(wrapper('ai').hidden).toBe(false);
   });
 });
@@ -440,27 +450,31 @@ describe('rendering is identical to 9c089f1 when showIf does not take effect', (
     },
   );
 
-  test('a field without a name on a form where showIf takes effect: renders and stays shown', async () => {
-    const { calls } = await mountForm(formDef([
+  test.each(['invalidNamelessAndUndefined', 'invalidXUsernameRadio', 'invalidBlankOption'] as const)(
+    '%s: the server keeps showIf off, and the screen is the 9c089f1 HTML',
+    async (key) => {
+      const def = LEGACY_RENDER_FORMS[key];
+      const showIfEnabled = conditionsEnabled(def.fields as unknown as unknown[], {
+        hasSubmitWebhook: def.hasSubmitWebhook,
+        usedByWebinar: false,
+      });
+      expect(showIfEnabled).toBe(false);
+      await mountForm({ ...def, showIfEnabled } as unknown as ReturnType<typeof formDef>);
+      expect(app()).toBe(LEGACY_RENDER_9C089F1[key]);
+    },
+  );
+
+  test('a field without a name fails the definition check: showIf off, no wrapper attributes', async () => {
+    const def = formDef([
       { name: 'topic', label: 'テーマ', type: 'radio', options: ['A', 'B'] },
       { label: '備考', type: 'text' },
-      { name: null, label: '番号', type: 'number' },
       { name: 'b_only', label: 'B用', type: 'text', showIf: { field: 'topic', in: ['B'] } },
-    ]));
-
+    ]);
+    expect(def.showIfEnabled).toBe(false);
+    await mountForm(def);
     const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field'));
-    expect(wrappers).toHaveLength(4);
-    // Unnamed fields get no data-field-name, so they are never hidden.
-    expect(wrappers.map((w) => w.dataset.fieldName ?? null)).toEqual(['topic', null, null, 'b_only']);
-    expect(wrappers[1].hidden).toBe(false);
-    expect(wrappers[3].hidden).toBe(true);
-    chooseRadio('topic', 'B');
-    expect(wrappers[1].hidden).toBe(false);
-    expect(wrappers[3].hidden).toBe(false);
-
-    typeInto('b_only', 'b');
-    submitForm('liff-form');
-    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+    expect(wrappers).toHaveLength(3);
+    expect(wrappers.every((w) => w.attributes.length === 1 && w.className === 'form-field')).toBe(true);
   });
 });
 

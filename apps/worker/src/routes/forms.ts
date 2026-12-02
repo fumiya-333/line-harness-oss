@@ -31,7 +31,7 @@ import { awardActivityMileage } from '../services/activity-mileage.js';
 import {
   canonicalJson,
   conditionsEnabled,
-  duplicateFieldNames,
+  fieldDefinitionError,
   evaluateFormVisibility,
   formHasConditions,
   normalizeAnswer,
@@ -154,14 +154,13 @@ function parseStoredFields(fieldsJson: string | null | undefined): unknown[] {
 async function showIfEnabledFor(db: D1Database, form: DbForm, fields: unknown[]): Promise<boolean> {
   const hasSubmitWebhook = Boolean(form.on_submit_webhook_url);
   if (hasSubmitWebhook || !formHasConditions(fields)) return false;
-  const duplicates = duplicateFieldNames(fields);
-  if (duplicates.length > 0) {
-    // Same-named fields cannot be told apart on screen or in the answers, so
-    // showIf stays off (9c089f1 behaviour). The definition needs fixing.
-    // Only the form id and field names are logged, never answers or secrets.
-    console.warn(
-      `[forms] showIf disabled for form ${form.id}: duplicate field names ${JSON.stringify(duplicates)}; fix the form definition`,
-    );
+  const definitionError = fieldDefinitionError(fields);
+  if (definitionError) {
+    // The definition would not pass today's save-time check (saved by an
+    // older worker or written to the DB directly), so showIf stays off and
+    // the form behaves as 9c089f1. One line so it can be fixed; the message
+    // names the form and its fields only, never answers or secrets.
+    console.warn(`[forms] showIf disabled for form ${form.id}: ${definitionError}; fix the form definition`);
     return false;
   }
   const usedByWebinar = await isFormUsedByWebinar(db, form.id);

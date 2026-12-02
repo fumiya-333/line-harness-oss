@@ -52,6 +52,39 @@ export const LEGACY_RENDER_FORMS = {
     webhookOrigin: null,
   },
 
+  /**
+   * Stored showIf definitions that fail today's save-time check, so the
+   * server keeps showIf off (DA round 7): they must render as in 9c089f1.
+   */
+  invalidNamelessAndUndefined: {
+    ...common,
+    fields: [
+      { name: 'topic', label: '相談テーマ', type: 'radio', options: ['AI活用', 'プログラミング'] },
+      { label: '名前なし', type: 'text' },
+      { name: 'undefined', label: 'undefined という名前', type: 'checkbox', options: ['a', 'b'], showIf: { field: 'topic', in: ['AI活用'] } },
+    ],
+    hasSubmitWebhook: false,
+    webhookOrigin: null,
+  },
+  invalidXUsernameRadio: {
+    ...common,
+    fields: [
+      { name: 'x_username', label: 'X ID', type: 'radio', required: true, options: ['alice', 'bob'] },
+      { name: 'note', label: 'メモ', type: 'text', showIf: { field: 'x_username', in: ['alice'] } },
+    ],
+    hasSubmitWebhook: false,
+    webhookOrigin: null,
+  },
+  invalidBlankOption: {
+    ...common,
+    fields: [
+      { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', ' '] },
+      { name: 'ai_tools', label: 'AIツール', type: 'text', required: true, showIf: { field: 'topic', in: ['AI活用'] } },
+    ],
+    hasSubmitWebhook: false,
+    webhookOrigin: null,
+  },
+
   /** Two-page X-Link form (webhook + x_username). */
   twoPage: {
     ...common,

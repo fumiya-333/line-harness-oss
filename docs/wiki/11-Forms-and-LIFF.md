@@ -73,16 +73,16 @@ interface FormField {
 
 **いつ効くか（サーバが実行時に決める）**
 
-- `showIf` が効くかどうかは、**サーバがその時点の DB の状態から決める**。条件は次の 3 つ全部:
+- `showIf` が効くかどうかは、**サーバがその時点の DB の状態から決める**。条件は次の 4 つ全部:
   1. `fields` のどれかに `showIf` がある
   2. 送信 webhook（`onSubmitWebhookUrl`）が無い
   3. そのフォームを参照するウェビナー CTA（`webinar_ctas.form_id`）が無い
-  4. `fields` に同じ `name`（文字列）の項目が 2 つ以上ない（旧 worker で保存した定義や DB から取り込んだ定義にありうる。画面でもサーバでも同名の項目を区別できないため、9c089f1 と同じ動作にする）。このときサーバのログに `[forms] showIf disabled for form <id>: duplicate field names [...]; fix the form definition` を 1 行出す（フォーム ID と項目名だけ。回答や秘密は出さない）。定義を直せば効くようになる
+  4. **`fields` 全体が、下の「保存時の検査」と同じ厳しい検査を通る**。保存時の 400 と実行時の判定は同じ 1 つの関数（`fieldDefinitionError`）を使う。旧 worker で保存した定義や DB に直接書いた定義が通らないときは、`showIf` は効かず、画面も送信も 9c089f1 と同じになる。サーバのログに `[forms] showIf disabled for form <id>: <理由>; fix the form definition` を 1 行出す（フォーム ID と項目名だけ。回答・選択肢の文・秘密は出さない）。定義を直せば効くようになる
 - 公開のフォーム取得（`GET /api/forms/:id`、LIFF 画面が読む）は、この判定結果を `showIfEnabled: true | false` で返す。LIFF のフォーム画面（`apps/worker/src/client/form.ts`）は**このフラグだけを見て**出し分ける（画面が webhook の有無などから自分で判定することはない）。フラグを知らない古い画面は全項目を出す。管理者向けの GET には含めない。
 - 送信（submit）も同じ関数で判定する。「効かない」なら、`showIf` 対応前とまったく同じ動作（全項目の必須検査、何も捨てない）。
 - 画面を開いてから送るまでの間に定義や状態が変わった場合は、次の「開いたままの画面」で 409 にする（何も保存しない）。
 - ウェビナー画面内のフォームは全項目を表示・必須判定する。ウェビナー CTA が付いているフォームは上の条件 3 で `showIf` が効かないので、ウェビナー画面とサーバの判定は食い違わない。
-- `x_username` に特別扱いは無い。`showIf` が効くフォームでは普通の項目として `showIf` に従う。
+- `x_username` は、`showIf` が効くフォームでは普通の項目として `showIf` に従う。ただし画面は `x_username` を常に文字入力欄として描くので、type は `text` でなければならない（検査で確かめる）。
 
 **開いたままの画面（`formVersion`）**
 
@@ -108,7 +108,8 @@ interface FormField {
 
 - radio / select / text など（checkbox 以外）: 回答（文字列）が `in` のどれかと一致すれば表示。
 - checkbox: チェックした値が 1 つでも `in` に含まれれば表示。
-- 比べる前に、回答・`in`・選択肢の改行を LF にそろえ（CRLF・CR → LF。HTML は属性値の CR を LF に変えるため）、前後の空白を取り除く（` AI活用 ` と `AI活用` は同じ）。全角・半角や大文字・小文字は区別する（完全一致）。
+- 比べる前に、回答・`in`・選択肢の改行を LF にそろえ（CRLF・CR → LF）、前後の空白を取り除く（` AI活用 ` と `AI活用` は同じ）。全角・半角や大文字・小文字は区別する（完全一致）。なお選択肢や `in` に CR があると検査を通らないので、`showIf` が効く定義の選択肢に CR は無い。
+- 画面の必須チェックも、`showIf` が効くときはサーバと同じ規則（`normalizeAnswer`）で未回答を判定する。空白だけの入力は、送る前に画面で止まる。
 - 送られていない・空白だけの文字列・空配列は「未回答」。「未回答」に当たるのは、`in` に空文字 `""` が含まれるときだけ（`"in": [""]` と書くと「まだ答えていない間だけ出す」になる）。
 - `field` の項目が隠れているときは、この項目も隠れる（連鎖する）。
 
@@ -132,31 +133,47 @@ interface FormField {
 
 **保存時の検査（`POST /api/forms`・`PUT /api/forms/:id`）**
 
-`fields` のどれかに `showIf` があるときだけ、次の場合を 400 で断る:
+`fields` のどれかに `showIf` があるときだけ、次の場合を 400 で断る。webhook・ウェビナー CTA 以外の項目は、実行時の判定（上の条件 4）と同じ関数で調べる:
 
 - webhook との併用、ウェビナー CTA が使っているフォームへの追加（上の「書き込み時の拒否」）
+- `name` が空でない文字列でない項目がある（`name` の無い項目・空文字・数値など。画面でもサーバでも項目を区別できないため）
 - `name` の重複
 - `name` に制御文字（U+0000〜U+001F、U+007F）が入っている（HTML が改行などを書き換えるため、画面で項目を見つけられなくなる）
 - `name` が `__proto__`・`constructor`・`prototype`（オブジェクトの予約キーと衝突するため）
 - 選択肢（`options`）か `showIf.in` の値に、LF 以外の制御文字（U+0000〜U+0009、U+000B〜U+001F、U+007F。CR を含む）が入っている（判定では CR を LF にそろえるが、保存時に早めに知らせる）
-- 空白だけの選択肢（`options`）がある（空白は「未回答」と区別できないため）
+- radio・select・checkbox の `options` が、空白だけでない文字列の配列になっていない（`options` が無い・空白だけの選択肢・文字列でない選択肢。空白は「未回答」と区別できないため）
+- `name` が `x_username` の項目の type が `text` でない
 - `showIf` の形が壊れている（`field` が文字列でない・`in` が文字列の配列でない）
 - 存在しない項目を指す
 - 自分自身を指す
 - 循環している
 
-`showIf` が 1 つも無い `fields` は従来どおり検査しない。検査を通さずに保存された定義（DB を直接書き換えた場合など）に壊れた `showIf`・存在しない項目への参照・循環があっても、その項目は「表示する」側に倒す。
+`showIf` が 1 つも無い `fields` は従来どおり検査しない。検査を通らない定義が DB にあっても（旧 worker で保存した、DB を直接書き換えたなど）、実行時の判定で `showIf` は効かない（上の条件 4）。
 
 **互換性**
 
-- `showIf` が効かないフォーム（`showIf` の無いフォーム、webhook かウェビナー CTA がある `showIf` のフォーム）では、LIFF 画面の描画（HTML。`name` の無い項目などの旧データも含む）、送る JSON、サーバの動作が `showIf` 対応前とまったく同じ。描画は 9c089f1 の画面で作った HTML と比べるテストで確かめている。
-- `showIf` が効く画面では、`name` が文字列でない項目も描画する。その項目は隠れず、条件の参照先にもならない。
-- 公開 GET と submit がウェビナー CTA の有無を調べるため、`webinar_ctas.form_id` に索引を足した（migration `073_webinar_ctas_form_index.sql`）。この問い合わせが失敗すると GET・submit は 500 になり（判定できないまま `showIfEnabled: false` で返すことはしない）、submit は何も保存しない。
+`showIf` が効かないフォーム（`showIf` の無いフォーム、webhook かウェビナー CTA がある `showIf` のフォーム、検査を通らない `showIf` のフォーム）で、`showIf` 対応前（9c089f1）と**同じもの**:
+
+- LIFF 画面の描画（HTML。`name` の無い項目などの旧データ、引用符を含む値の書き方 `escapeHtml` も含めて 9c089f1 と同じ。9c089f1 の画面で作った HTML と比べるテストで確かめている）
+- LIFF 画面が送る JSON（`formVersion` は付けない）
+- submit の必須検査と保存（何も捨てない）、`PUT /api/forms/:id`（無条件の更新。409 は無い）、管理者向けの GET
+
+**変わるもの**（`showIf` の無いフォームにも及ぶ）:
+
+- 公開 GET（`GET /api/forms/:id`）の応答に `showIfEnabled`（このときは `false`）と `formVersion` が増える。古い画面は無視する。
+- 途中保存（`POST /api/forms/:id/partial`）は、2 ページ版のフォーム（`x_username` の項目と webhook がある）だけが受け付ける。それ以外は 400、存在しないフォームは 404。2 ページ版でも、そのフォームの `fields` に無いキーは捨てる。LIFF 画面が送るのは 2 ページ版の 1 ページ目の項目だけなので、画面からの動作は変わらない（外部から直接呼んでいた使い方は変わる）。
+- `PUT /api/webinars/:id/ctas` は、`showIf` を持つフォームを CTA に指定すると 400（`form_uses_show_if`）。
+
+**DB の変更（migration 073）**
+
+- 公開 GET と submit がウェビナー CTA の有無を調べるため、D1 の `webinar_ctas.form_id` に索引を足した（`packages/db/migrations/073_webinar_ctas_form_index.sql`。`CREATE INDEX IF NOT EXISTS` だけの追加で、既存データは変えない。`bootstrap.sql` も再生成済み）。
+- この問い合わせが失敗すると GET・submit は 500 になる（判定できないまま `showIfEnabled: false` で返すことはしない）。submit は何も保存しない。
+- 反映は、このリポジトリの更新の決まりに従う（[26-Manual-Update.md](26-Manual-Update.md)）。公式版は `npx create-line-harness@latest update` が migration を SQL 文単位で適用する（適用済みはスキップ）。独自フォークは、取り込んだ migration をステージングの D1 で確かめてから本番に適用する。`d1 execute --file ... || true` は使わない。新規環境は [21-Deployment.md](21-Deployment.md) の手順で `bootstrap.sql` から作る。
 
 **デプロイの順序**
 
 - `showIf` に対応していない旧 worker に `showIf` 付きの `fields` を入れると、`showIf` は無視される。旧画面では全分岐の項目が表示され、旧サーバは全分岐の必須項目を要求するため、送信できなくなることがある。
-- 順序は、**worker のデプロイを先に、`showIf` 付き `fields` の反映を後に**する。
+- 順序は、**migration 073 の適用と worker のデプロイを先に、`showIf` 付き `fields` の反映を後に**する。
 
 ### フィールドタイプ一覧
 
