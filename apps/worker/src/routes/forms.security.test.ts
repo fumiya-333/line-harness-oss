@@ -245,13 +245,14 @@ describe('LIFF identity enforcement', () => {
         Authorization: 'Bearer valid-line-id-token',
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ friendId: 'victim-friend', data: { score: 42 } }),
+      // x_username is a field of the form; score is not (unknown keys are dropped).
+      body: JSON.stringify({ friendId: 'victim-friend', data: { x_username: 'alice', score: 42 } }),
     }, bindings);
 
     expect(res.status).toBe(200);
     expect(mocks.getFriendByLineUserId).toHaveBeenCalledWith(bindings.DB, 'line-real');
     expect(bind).toHaveBeenCalledWith(
-      JSON.stringify({ existing: true, score: 42 }),
+      JSON.stringify({ existing: true, x_username: 'alice' }),
       '2026-08-04T12:00:00+09:00',
       'friend-real',
     );

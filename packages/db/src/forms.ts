@@ -189,19 +189,7 @@ export interface UpdateFormInput {
   ogImageUrl?: string | null;
 }
 
-export async function updateForm(
-  db: D1Database,
-  id: string,
-  input: UpdateFormInput,
-): Promise<Form | null> {
-  const existing = await getFormById(db, id);
-  if (!existing) return null;
-
-  const now = jstNow();
-
-  await db
-    .prepare(
-      `UPDATE forms
+const UPDATE_FORM_SET = `UPDATE forms
        SET name = ?,
            description = ?,
            fields = ?,
@@ -217,45 +205,106 @@ export async function updateForm(
            og_title = ?,
            og_description = ?,
            og_image_url = ?,
-           updated_at = ?
-       WHERE id = ?`,
-    )
-    .bind(
-      input.name ?? existing.name,
-      'description' in input ? (input.description ?? null) : existing.description,
-      input.fields ?? existing.fields,
-      'onSubmitTagId' in input ? (input.onSubmitTagId ?? null) : existing.on_submit_tag_id,
-      'onSubmitScenarioId' in input
-        ? (input.onSubmitScenarioId ?? null)
-        : existing.on_submit_scenario_id,
-      'onSubmitMessageType' in input
-        ? (input.onSubmitMessageType ?? null)
-        : existing.on_submit_message_type,
-      'onSubmitMessageContent' in input
-        ? (input.onSubmitMessageContent ?? null)
-        : existing.on_submit_message_content,
-      'onSubmitWebhookUrl' in input
-        ? (input.onSubmitWebhookUrl ?? null)
-        : existing.on_submit_webhook_url,
-      'onSubmitWebhookHeaders' in input
-        ? (input.onSubmitWebhookHeaders ?? null)
-        : existing.on_submit_webhook_headers,
-      'onSubmitWebhookFailMessage' in input
-        ? (input.onSubmitWebhookFailMessage ?? null)
-        : existing.on_submit_webhook_fail_message,
-      'saveToMetadata' in input
-        ? (input.saveToMetadata !== false ? 1 : 0)
-        : existing.save_to_metadata,
-      'isActive' in input ? (input.isActive ? 1 : 0) : existing.is_active,
-      'ogTitle' in input ? (input.ogTitle ?? null) : existing.og_title,
-      'ogDescription' in input ? (input.ogDescription ?? null) : existing.og_description,
-      'ogImageUrl' in input ? (input.ogImageUrl ?? null) : existing.og_image_url,
-      now,
-      id,
-    )
+           updated_at = ?`;
+
+export async function updateForm(
+  db: D1Database,
+  id: string,
+  input: UpdateFormInput,
+): Promise<Form | null> {
+  const existing = await getFormById(db, id);
+  if (!existing) return null;
+
+  await db
+    .prepare(`${UPDATE_FORM_SET} WHERE id = ?`)
+    .bind(...updateFormValues(input, existing, jstNow()), id)
     .run();
 
   return getFormById(db, id);
+}
+
+export type ConditionalFormUpdateResult =
+  | { status: 'updated'; form: Form }
+  | { status: 'conflict' }
+  | { status: 'not_found' };
+
+/**
+ * Optimistic-lock variant of updateForm. `expected` is the row the caller
+ * read (and validated). The UPDATE only applies while the row still has the
+ * same updated_at, fields and on_submit_webhook_url; if anything changed in
+ * between (another writer), nothing is written and 'conflict' is returned.
+ * Unsent values are taken from `expected`, never from a newer row.
+ */
+export async function updateFormIfUnchanged(
+  db: D1Database,
+  id: string,
+  input: UpdateFormInput,
+  expected: Form,
+): Promise<ConditionalFormUpdateResult> {
+  const result = await db
+    .prepare(
+      `${UPDATE_FORM_SET}
+       WHERE id = ? AND updated_at = ? AND fields = ? AND on_submit_webhook_url IS ?`,
+    )
+    .bind(
+      ...updateFormValues(input, expected, jstNow()),
+      id,
+      expected.updated_at,
+      expected.fields,
+      expected.on_submit_webhook_url,
+    )
+    .run();
+
+  if (!result.meta?.changes) {
+    const current = await getFormById(db, id);
+    return current ? { status: 'conflict' } : { status: 'not_found' };
+  }
+  const form = await getFormById(db, id);
+  return form ? { status: 'updated', form } : { status: 'not_found' };
+}
+
+/** True when a webinar CTA card links to this form. */
+export async function isFormUsedByWebinar(db: D1Database, formId: string): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT 1 AS used FROM webinar_ctas WHERE form_id = ? LIMIT 1`)
+    .bind(formId)
+    .first<{ used: number }>();
+  return Boolean(row);
+}
+
+function updateFormValues(input: UpdateFormInput, existing: Form, now: string): unknown[] {
+  return [
+    input.name ?? existing.name,
+    'description' in input ? (input.description ?? null) : existing.description,
+    input.fields ?? existing.fields,
+    'onSubmitTagId' in input ? (input.onSubmitTagId ?? null) : existing.on_submit_tag_id,
+    'onSubmitScenarioId' in input
+      ? (input.onSubmitScenarioId ?? null)
+      : existing.on_submit_scenario_id,
+    'onSubmitMessageType' in input
+      ? (input.onSubmitMessageType ?? null)
+      : existing.on_submit_message_type,
+    'onSubmitMessageContent' in input
+      ? (input.onSubmitMessageContent ?? null)
+      : existing.on_submit_message_content,
+    'onSubmitWebhookUrl' in input
+      ? (input.onSubmitWebhookUrl ?? null)
+      : existing.on_submit_webhook_url,
+    'onSubmitWebhookHeaders' in input
+      ? (input.onSubmitWebhookHeaders ?? null)
+      : existing.on_submit_webhook_headers,
+    'onSubmitWebhookFailMessage' in input
+      ? (input.onSubmitWebhookFailMessage ?? null)
+      : existing.on_submit_webhook_fail_message,
+    'saveToMetadata' in input
+      ? (input.saveToMetadata !== false ? 1 : 0)
+      : existing.save_to_metadata,
+    'isActive' in input ? (input.isActive ? 1 : 0) : existing.is_active,
+    'ogTitle' in input ? (input.ogTitle ?? null) : existing.og_title,
+    'ogDescription' in input ? (input.ogDescription ?? null) : existing.og_description,
+    'ogImageUrl' in input ? (input.ogImageUrl ?? null) : existing.og_image_url,
+    now,
+  ];
 }
 
 export async function deleteForm(db: D1Database, id: string): Promise<void> {

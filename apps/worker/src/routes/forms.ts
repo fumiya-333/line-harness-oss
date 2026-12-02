@@ -4,7 +4,8 @@ import {
   getFormsWithStats,
   getFormById,
   createForm,
-  updateForm,
+  updateFormIfUnchanged,
+  isFormUsedByWebinar,
   deleteForm,
   getFormSubmissions,
   createFormSubmission,
@@ -30,6 +31,7 @@ import { awardActivityMileage } from '../services/activity-mileage.js';
 import {
   conditionsEnabled,
   evaluateFormVisibility,
+  formHasConditions,
   normalizeAnswer,
   validateAnswerShapes,
   validateFieldConditions,
@@ -303,28 +305,45 @@ forms.put('/api/forms/:id', async (c) => {
       ogImageUrl?: string | null;
     }>();
 
+    // The row read here is both what the showIf checks validate and the
+    // optimistic-lock version the UPDATE is conditioned on (see below).
+    const current = await getFormById(c.env.DB, id);
+    if (!current) {
+      return c.json({ success: false, error: 'Form not found' }, 404);
+    }
+
     // showIf checks run on the form as it will be after this update: values
     // not sent keep their current value. Only when fields or the webhook
     // change, so unrelated edits of an existing form are never blocked.
     if (body.fields !== undefined || body.onSubmitWebhookUrl !== undefined) {
-      const current = await getFormById(c.env.DB, id);
-      if (current) {
-        let nextFields: unknown = body.fields;
-        if (nextFields === undefined) {
-          try {
-            nextFields = JSON.parse(current.fields || '[]');
-          } catch {
-            nextFields = [];
-          }
+      let nextFields: unknown = body.fields;
+      if (nextFields === undefined) {
+        try {
+          nextFields = JSON.parse(current.fields || '[]');
+        } catch {
+          nextFields = [];
         }
-        const nextWebhook =
-          body.onSubmitWebhookUrl !== undefined ? body.onSubmitWebhookUrl : current.on_submit_webhook_url;
-        const conditionError = validateFieldConditions(nextFields, {
-          hasSubmitWebhook: Boolean(nextWebhook),
-        });
-        if (conditionError) {
-          return c.json({ success: false, error: conditionError }, 400);
-        }
+      }
+      const nextWebhook =
+        body.onSubmitWebhookUrl !== undefined ? body.onSubmitWebhookUrl : current.on_submit_webhook_url;
+      const conditionError = validateFieldConditions(nextFields, {
+        hasSubmitWebhook: Boolean(nextWebhook),
+      });
+      if (conditionError) {
+        return c.json({ success: false, error: conditionError }, 400);
+      }
+      // The webinar player shows and requires every field, so a form used by
+      // a webinar CTA cannot get showIf.
+      if (
+        body.fields !== undefined &&
+        Array.isArray(body.fields) &&
+        formHasConditions(body.fields) &&
+        (await isFormUsedByWebinar(c.env.DB, id))
+      ) {
+        return c.json(
+          { success: false, error: 'fields: showIf cannot be used on a form that a webinar CTA uses' },
+          400,
+        );
       }
     }
 
@@ -346,14 +365,22 @@ forms.put('/api/forms/:id', async (c) => {
     if (body.ogDescription !== undefined) updates.ogDescription = body.ogDescription;
     if (body.ogImageUrl !== undefined) updates.ogImageUrl = body.ogImageUrl;
 
-    const updated = await updateForm(c.env.DB, id, updates as any);
-
-    if (!updated) {
+    // Optimistic lock: write only if the row is still the one validated above
+    // (same updated_at, fields and webhook). A concurrent update in between
+    // makes this a 409 instead of silently combining two checked states.
+    const result = await updateFormIfUnchanged(c.env.DB, id, updates as any, current);
+    if (result.status === 'not_found') {
       return c.json({ success: false, error: 'Form not found' }, 404);
+    }
+    if (result.status === 'conflict') {
+      return c.json(
+        { success: false, error: 'The form was changed by another update. Reload and try again.' },
+        409,
+      );
     }
 
     const liffId = (await resolveDefaultLineAccount(c.env.DB))?.liff_id ?? null;
-    return c.json({ success: true, data: serializeForm(updated, { liffId }) });
+    return c.json({ success: true, data: serializeForm(result.form, { liffId }) });
   } catch (err) {
     console.error('PUT /api/forms/:id error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
@@ -437,29 +464,49 @@ forms.post('/api/forms/:id/partial', async (c) => {
       return c.json({ success: false, error: 'Friend not found' }, 404);
     }
 
+    // Partial saves are tied to a real form, and only that form's own field
+    // names are merged into the friend's metadata (unknown keys are dropped).
+    const form = await getFormById(c.env.DB, c.req.param('id'));
+    if (!form) {
+      return c.json({ success: false, error: 'Form not found' }, 404);
+    }
+    let fields: unknown = [];
+    try {
+      fields = JSON.parse(form.fields || '[]');
+    } catch {
+      fields = [];
+    }
+    if (!Array.isArray(fields)) fields = [];
+    const fieldList = fields as unknown[];
+
     // Partial saves belong to the two-page X-Link form (webhook forms only).
     // A form where showIf is enabled is a one-page form without a webhook, so
     // a partial save for it is refused instead of merging answers whose
     // visibility is not final yet.
-    const form = await getFormById(c.env.DB, c.req.param('id'));
-    if (form) {
-      let fields: unknown = [];
-      try {
-        fields = JSON.parse(form.fields || '[]');
-      } catch {
-        fields = [];
-      }
-      if (Array.isArray(fields) && conditionsEnabled(fields, Boolean(form.on_submit_webhook_url))) {
-        return c.json(
-          { success: false, error: 'Partial save is not supported for forms that use showIf' },
-          400,
-        );
-      }
+    if (conditionsEnabled(fieldList, Boolean(form.on_submit_webhook_url))) {
+      return c.json(
+        { success: false, error: 'Partial save is not supported for forms that use showIf' },
+        400,
+      );
+    }
+
+    const fieldNames = new Set(
+      fieldList
+        .map((f) => (f !== null && typeof f === 'object' ? (f as { name?: unknown }).name : undefined))
+        .filter((name): name is string => typeof name === 'string'),
+    );
+    // Null-prototype so a defined field literally named "__proto__" is kept as
+    // a key, exactly as the previous `{ ...body.data }` spread did.
+    const partialData: Record<string, unknown> = Object.create(null);
+    const sent: Record<string, unknown> =
+      body.data !== null && typeof body.data === 'object' ? body.data : {};
+    for (const key of Object.keys(sent)) {
+      if (fieldNames.has(key)) partialData[key] = sent[key];
     }
 
     // Save survey data to friend metadata (merge with existing)
     const existingMeta = friend.metadata ? JSON.parse(friend.metadata) : {};
-    const merged = { ...existingMeta, ...body.data };
+    const merged = { ...existingMeta, ...partialData };
     await c.env.DB.prepare(
       'UPDATE friends SET metadata = ?, updated_at = ? WHERE id = ?',
     ).bind(JSON.stringify(merged), jstNow(), friend.id).run();

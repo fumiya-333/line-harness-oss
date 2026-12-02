@@ -94,6 +94,16 @@ export function formHasConditions(fields: readonly unknown[]): boolean {
   return fields.some(hasShowIfKey);
 }
 
+/** formHasConditions on a stored `forms.fields` JSON string (invalid JSON → false). */
+export function storedFieldsHaveConditions(fieldsJson: string | null | undefined): boolean {
+  try {
+    const fields: unknown = JSON.parse(fieldsJson || '[]');
+    return Array.isArray(fields) && formHasConditions(fields);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Whether `showIf` takes effect on this form: it has at least one `showIf`
  * and no submit webhook. When false, the form behaves exactly as a form
@@ -257,6 +267,10 @@ export function validateFieldConditions(
   for (const field of fields) {
     const name = fieldName(field);
     if (name === null) continue;
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001F\u007F]/.test(name)) {
+      return `fields: field name ${JSON.stringify(name)} contains a control character (HTML rewrites them, so the field could not be found on screen)`;
+    }
     if (RESERVED_FIELD_NAMES.has(name)) {
       return `fields: field name "${name}" is reserved and cannot be used when showIf is used`;
     }

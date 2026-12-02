@@ -5,7 +5,8 @@ import type { Env } from '../index.js';
 const mocks = vi.hoisted(() => ({
   getFormById: vi.fn(),
   createForm: vi.fn(),
-  updateForm: vi.fn(),
+  updateFormIfUnchanged: vi.fn(),
+  isFormUsedByWebinar: vi.fn(),
   getFriendByLineUserId: vi.fn(),
   getFriendById: vi.fn(),
   createFormSubmission: vi.fn(),
@@ -19,7 +20,8 @@ vi.mock('@line-crm/db', () => ({
   getFormsWithStats: vi.fn(),
   getFormById: mocks.getFormById,
   createForm: mocks.createForm,
-  updateForm: mocks.updateForm,
+  updateFormIfUnchanged: mocks.updateFormIfUnchanged,
+  isFormUsedByWebinar: mocks.isFormUsedByWebinar,
   deleteForm: vi.fn(),
   getFormSubmissions: vi.fn(),
   createFormSubmission: mocks.createFormSubmission,
@@ -188,6 +190,15 @@ function savedSubmission(): Record<string, unknown> {
 
 beforeEach(() => {
   mocks.getFormById.mockResolvedValue({ ...baseForm });
+  mocks.isFormUsedByWebinar.mockResolvedValue(false);
+  // Default: the optimistic-lock update succeeds and applies the (camelCase)
+  // updates the route passes; only `fields` / `name` matter in these tests.
+  mocks.updateFormIfUnchanged.mockImplementation(
+    async (_db: unknown, _id: string, updates: Record<string, unknown>, expected: Record<string, unknown>) => ({
+      status: 'updated',
+      form: { ...expected, ...('fields' in updates ? { fields: updates.fields } : {}), ...('name' in updates ? { name: updates.name } : {}) },
+    }),
+  );
   mocks.verifyCallerLineUserId.mockResolvedValue('line-real');
   mocks.getFriendByLineUserId.mockResolvedValue({ ...friend });
   mocks.getFriendById.mockResolvedValue({ ...friend });
@@ -469,23 +480,45 @@ describe('partial save (two-page X-Link forms only)', () => {
     expect(metadataWrites(bind)).toEqual([{ existing: true, ...data }]);
   });
 
-  test('forms without showIf merge the partial data as before', async () => {
+  test('forms without showIf merge only keys that are fields of that form', async () => {
     mocks.getFormById.mockResolvedValue({
       ...baseForm,
       fields: JSON.stringify([{ name: 'name', label: 'お名前', type: 'text' }]),
     });
     const { bindings, bind } = env();
-    const data = { name: '山田太郎', anything: 'kept' };
-    const res = await partial(bindings, data);
+    const res = await partial(bindings, { name: '山田太郎', language: 'Python', anything: 'dropped' });
     expect(res.status).toBe(200);
-    expect(metadataWrites(bind)).toEqual([{ existing: true, ...data }]);
+    expect(metadataWrites(bind)).toEqual([{ existing: true, name: '山田太郎' }]);
   });
 
-  test('an unknown form id merges the partial data as before', async () => {
+  test('the two-page X-Link page 1 keys (survey fields) are all merged, as before', async () => {
+    // What the LIFF two-page layout sends to /partial: every survey field
+    // (all fields except x_username), which are all fields of the form.
+    mocks.getFormById.mockResolvedValue({
+      ...baseForm,
+      fields: JSON.stringify([
+        { name: 'q1', label: 'Q1', type: 'radio', options: ['A', 'B'] },
+        { name: 'q2', label: 'Q2', type: 'checkbox', options: ['X', 'Y'] },
+        { name: 'q3', label: 'Q3', type: 'text' },
+        { name: 'x_username', label: 'X ID', type: 'text' },
+      ]),
+      on_submit_webhook_url: 'https://verify.example.test/api/engagement-gates/gate-1/verify?username={x_username}',
+    });
+    const { bindings, bind } = env();
+    const surveyData = { q1: 'A', q2: ['X', 'Y'], q3: 'メモ' };
+    const res = await partial(bindings, surveyData);
+    expect(res.status).toBe(200);
+    expect(metadataWrites(bind)).toEqual([{ existing: true, ...surveyData }]);
+  });
+
+  test('an unknown form id is 404 and writes nothing', async () => {
     mocks.getFormById.mockResolvedValue(null);
     const { bindings, bind } = env();
-    await partial(bindings, { language: 'Python' });
-    expect(metadataWrites(bind)).toEqual([{ existing: true, language: 'Python' }]);
+    const res = await partial(bindings, { language: 'Python' });
+    expect(res.status).toBe(404);
+    expect(((await res.json()) as { error: string }).error).toBe('Form not found');
+    expect(metadataWrites(bind)).toEqual([]);
+    expect(bind).not.toHaveBeenCalled();
   });
 });
 
@@ -527,6 +560,14 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
       /form a cycle/,
     ],
     [
+      'a control character in a name',
+      [
+        { name: 'topic', label: 't', type: 'radio' },
+        { name: 'a\rb', label: 'x', type: 'text', showIf: { field: 'topic', in: ['A'] } },
+      ],
+      /contains a control character/,
+    ],
+    [
       'a reserved name (__proto__)',
       [
         { name: '__proto__', label: 'p', type: 'text' },
@@ -557,12 +598,11 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
     }, bindings);
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: string }).error).toMatch(message);
-    expect(mocks.updateForm).not.toHaveBeenCalled();
+    expect(mocks.updateFormIfUnchanged).not.toHaveBeenCalled();
   });
 
   test('fields without any showIf are not checked (duplicates still accepted as before)', async () => {
     mocks.createForm.mockImplementation(async (_db, input: { fields: string }) => ({ ...baseForm, fields: input.fields }));
-    mocks.updateForm.mockImplementation(async (_db, _id, updates: { fields: string }) => ({ ...baseForm, fields: updates.fields }));
     const fields = [
       { name: 'a', label: 'a', type: 'text' },
       { name: 'a', label: 'a2', type: 'text' },
@@ -617,7 +657,6 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
   });
 
   test('PUT judges the state after the update: values not sent keep their current value', async () => {
-    mocks.updateForm.mockImplementation(async (_db, _id, updates: Record<string, unknown>) => ({ ...baseForm, ...updates }));
     const { bindings } = env();
 
     // 1. Current form has showIf and no webhook → adding a webhook alone is refused.
@@ -641,7 +680,7 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
     // 4. Removing the webhook from a form that has it is fine.
     const clear = await put(bindings, { onSubmitWebhookUrl: null });
     expect(clear.status).toBe(200);
-    expect(mocks.updateForm).toHaveBeenCalledTimes(2);
+    expect(mocks.updateFormIfUnchanged).toHaveBeenCalledTimes(2);
   });
 
   test('PUT that changes neither fields nor the webhook is not checked (an existing unsupported form can still be renamed)', async () => {
@@ -649,7 +688,6 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
       ...baseForm,
       on_submit_webhook_url: 'https://hook.example.test/check',
     });
-    mocks.updateForm.mockImplementation(async () => ({ ...baseForm, name: 'renamed' }));
     const { bindings } = env();
     const res = await put(bindings, { name: 'renamed' });
     expect(res.status).toBe(200);
@@ -679,7 +717,6 @@ describe('showIf survives form create / update / read', () => {
   });
 
   test('PUT /api/forms/:id stores and returns showIf', async () => {
-    mocks.updateForm.mockImplementation(async (_db, _id, updates: { fields: string }) => rowFromInput(updates.fields));
     const { bindings } = env();
 
     const res = await app(true).request('/api/forms/form-1', {
@@ -689,7 +726,7 @@ describe('showIf survives form create / update / read', () => {
     }, bindings);
 
     expect(res.status).toBe(200);
-    const updates = mocks.updateForm.mock.calls[0][2] as { fields: string };
+    const updates = mocks.updateFormIfUnchanged.mock.calls[0][2] as { fields: string };
     expect(JSON.parse(updates.fields)).toEqual(consultationFields);
     const body = (await res.json()) as { data: { fields: unknown[] } };
     expect(body.data.fields).toEqual(consultationFields);

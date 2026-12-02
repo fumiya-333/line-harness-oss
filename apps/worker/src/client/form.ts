@@ -600,7 +600,9 @@ function render(): void {
       nextBtn.disabled = true;
       nextBtn.textContent = '保存中...';
 
-      const surveyData: Record<string, unknown> = Object.create(null);
+      // Two-page layout only exists with a webhook, where showIf is off:
+      // a plain object, as before.
+      const surveyData: Record<string, unknown> = {};
       for (const field of surveyFields) {
         if (hidden.has(field.name)) continue;
         if (field.type === 'checkbox') {
@@ -1020,9 +1022,10 @@ function collectFormData(): Record<string, unknown> {
   const { formDef } = state;
   if (!formDef) return {};
 
-  // Null-prototype object so a field named like `__proto__` is kept as a key
-  // (the same object shape the visibility check reads).
-  const result: Record<string, unknown> = Object.create(null);
+  // With showIf in effect, use a null-prototype object so the payload has
+  // exactly the keys the visibility check read. Otherwise keep the plain
+  // object used before showIf existed, so the JSON sent is unchanged.
+  const result: Record<string, unknown> = showIfEnabled(formDef) ? Object.create(null) : {};
   // Answers to fields hidden by showIf are not sent (the server drops them too).
   const hidden = hiddenFieldNames();
 

@@ -5,6 +5,7 @@ import {
   formHasConditions,
   normalizeAnswer,
   parseShowIf,
+  storedFieldsHaveConditions,
   validateAnswerShapes,
   validateFieldConditions,
   wrapFormFieldHtml,
@@ -309,6 +310,25 @@ describe('validateFieldConditions (save-time check)', () => {
     expect(validateFieldConditions([{ name: 'a', showIf: null }], { hasSubmitWebhook: true })).toBeNull();
   });
 
+  test('names without control characters (including U+0080 and non-ASCII) are fine', () => {
+    expect(validateFieldConditions([
+      { name: 'テーマ', type: 'radio' },
+      { name: 'a b\u0080', type: 'text', showIf: { field: 'テーマ', in: ['x'] } },
+    ], noWebhook)).toBeNull();
+  });
+
+  test('control characters are not checked on forms without showIf', () => {
+    expect(validateFieldConditions([{ name: 'a\rb' }], noWebhook)).toBeNull();
+  });
+
+  test('storedFieldsHaveConditions reads stored JSON safely', () => {
+    expect(storedFieldsHaveConditions(JSON.stringify(consultationFields))).toBe(true);
+    expect(storedFieldsHaveConditions(JSON.stringify([{ name: 'a' }]))).toBe(false);
+    expect(storedFieldsHaveConditions('not json')).toBe(false);
+    expect(storedFieldsHaveConditions(null)).toBe(false);
+    expect(storedFieldsHaveConditions(undefined)).toBe(false);
+  });
+
   test('accepts a well-formed conditional form without a webhook', () => {
     expect(validateFieldConditions(consultationFields, noWebhook)).toBeNull();
   });
@@ -328,6 +348,10 @@ describe('validateFieldConditions (save-time check)', () => {
       ],
       /duplicate field name "note"/,
     ],
+    ['a CR in a name', [{ name: 'a' }, { name: 'a\rb', showIf: { field: 'a', in: ['x'] } }], /contains a control character/],
+    ['a LF in a name', [{ name: 'a\nb' }, { name: 'c', showIf: { field: 'a\nb', in: ['x'] } }], /contains a control character/],
+    ['a NUL in a name', [{ name: 'a\u0000' }, { name: 'c', showIf: { field: 'a\u0000', in: ['x'] } }], /contains a control character/],
+    ['a DEL in a name', [{ name: 'a\u007f' }, { name: 'c', showIf: { field: 'a\u007f', in: ['x'] } }], /contains a control character/],
     ['__proto__ name', [{ name: 'a' }, { name: '__proto__', showIf: { field: 'a', in: ['x'] } }], /"__proto__" is reserved/],
     ['constructor name', [{ name: 'constructor' }, { name: 'b', showIf: { field: 'constructor', in: ['x'] } }], /"constructor" is reserved/],
     ['prototype name', [{ name: 'prototype' }, { name: 'b', showIf: { field: 'a', in: ['x'] } }], /"prototype" is reserved/],

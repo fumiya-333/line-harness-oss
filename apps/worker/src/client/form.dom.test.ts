@@ -10,6 +10,8 @@ import { evaluateFormVisibility } from '../lib/form-visibility.js';
 interface FetchCall {
   url: string;
   body: unknown;
+  /** The request body exactly as sent (JSON text). */
+  raw: string | undefined;
 }
 
 const consultationFields = [
@@ -63,8 +65,14 @@ async function mountForm(def: ReturnType<typeof formDef>) {
   const calls: FetchCall[] = [];
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    const raw = init?.body ? String(init.body) : undefined;
+    calls.push({ url, body: raw ? JSON.parse(raw) : undefined, raw });
     if (url === '/api/forms/form-1') return jsonResponse({ success: true, data: def });
+    // X Harness (two-page X-Link form): replier pool and verification.
+    if (url.includes('/repliers')) return jsonResponse({ success: true, data: [] });
+    if (url.includes('/verify?')) {
+      return jsonResponse({ success: true, data: { eligible: true, conditions: [] } });
+    }
     if (url.endsWith('/submit')) return jsonResponse({ success: true, data: { id: 's-1' } }, 201);
     return jsonResponse({ success: true });
   }));
@@ -283,4 +291,62 @@ describe('LIFF form conditional display: scope', () => {
     // The server evaluates the parsed payload the same way: dep stays visible.
     expect(evaluateFormVisibility(fields, sent).visible).toEqual([true, true]);
   });
+});
+
+describe('payloads are unchanged from before showIf when showIf is off (9c089f1)', () => {
+  // Before showIf, the LIFF form built payloads on a plain `{}`. Assigning a
+  // string to `__proto__` on a plain object is ignored, so a field literally
+  // named `__proto__` was never sent. When showIf is off the payload must stay
+  // byte-for-byte the same.
+
+  test('one-page form without showIf: a __proto__ field is not sent, exactly as before', async () => {
+    const { calls } = await mountForm(formDef([
+      { name: 'name', label: 'お名前', type: 'text', required: true },
+      { name: '__proto__', label: 'P', type: 'text' },
+      { name: 'tags', label: 'タグ', type: 'checkbox', options: ['A', 'B'] },
+    ]));
+
+    typeInto('name', '山田太郎');
+    typeInto('__proto__', 'X');
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+
+    expect(submitCalls(calls)[0].raw).toBe('{"data":{"name":"山田太郎","tags":[]}}');
+  });
+
+  test('two-page X-Link form (webhook, showIf ignored): partial save and final submit send the same JSON as before', async () => {
+    const { calls } = await mountForm(formDef([
+      { name: 'q1', label: 'Q1', type: 'radio', required: true, options: ['A', 'B'] },
+      { name: '__proto__', label: 'P', type: 'text' },
+      { name: 'note', label: 'メモ', type: 'text', showIf: { field: 'q1', in: ['B'] } },
+      { name: 'x_username', label: 'X ID', type: 'text', required: true },
+    ], {
+      hasSubmitWebhook: true,
+      webhookOrigin: 'https://xh.example.test',
+      webhookGateId: 'gate-1',
+    }));
+
+    // Page 1 (survey). showIf is ignored on webhook forms: note stays shown.
+    chooseRadio('q1', 'A');
+    typeInto('__proto__', 'X');
+    typeInto('note', ' memo ');
+    expect(wrapper('note').hidden).toBe(false);
+    submitForm('survey-form');
+    await vi.waitFor(() => expect(document.getElementById('form-page-2')!.hidden).toBe(false));
+
+    const partial = calls.filter((c) => c.url === '/api/forms/form-1/partial');
+    expect(partial).toHaveLength(1);
+    expect(partial[0].raw).toBe('{"data":{"q1":"A","note":"memo"}}');
+
+    // Page 2: enter the X ID; leaving the field verifies it against X Harness.
+    typeInto('x_username', 'alice');
+    document.getElementsByName('x_username')[0].dispatchEvent(new Event('blur'));
+    await vi.waitFor(() => expect(calls.some((c) => c.url.includes('/verify?username=alice'))).toBe(true));
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Final submit (plays the condition animation, ~3.3 s).
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1), { timeout: 8000 });
+    expect(submitCalls(calls)[0].raw).toBe('{"data":{"q1":"A","note":" memo ","x_username":"alice"}}');
+  }, 15000);
 });
