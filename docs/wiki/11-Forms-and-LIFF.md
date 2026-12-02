@@ -55,8 +55,27 @@ interface FormField {
   required?: boolean  // 必須項目か（デフォルト: false）
   options?: string[]  // select, radio, checkbox で使用する選択肢
   placeholder?: string // プレースホルダーテキスト
+  showIf?: { field: string; in: string[] } // 条件表示（下記）
 }
 ```
+
+### 条件表示（showIf）
+
+前の回答に応じて項目を出し分けるには `showIf` を付ける。`field` に別の項目の `name`、`in` に「この回答のときだけ出す」値を並べる。
+
+```json
+[
+  { "name": "topic", "label": "相談テーマ", "type": "radio", "required": true, "options": ["AI活用", "プログラミング"] },
+  { "name": "ai_tools", "label": "使っているAIツール", "type": "text", "required": true, "showIf": { "field": "topic", "in": ["AI活用"] } },
+  { "name": "language", "label": "学びたい言語", "type": "select", "required": true, "options": ["Python", "JavaScript"], "showIf": { "field": "topic", "in": ["プログラミング"] } }
+]
+```
+
+- radio / select / text など（回答が文字列）: 回答が `in` のどれかと一致すれば表示。
+- checkbox（回答が配列）: チェックした値が 1 つでも `in` に含まれれば表示。
+- `field` の項目が隠れているときは、この項目も隠れる（連鎖する）。
+- 隠れている項目は必須チェックの対象外。送信時はサーバ側でも条件を評価し、隠れている項目の回答は保存・メタデータ・Webhook に渡る前に捨てる。
+- `showIf` の形が壊れている、`field` が存在しない項目を指す、自己参照・循環している場合は「表示する」側に倒す。
 
 ### フィールドタイプ一覧
 

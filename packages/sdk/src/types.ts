@@ -390,6 +390,12 @@ export interface FormField {
   required?: boolean
   options?: string[]  // for select, radio, checkbox
   placeholder?: string
+  /**
+   * Show this field only when the answer to field `field` is one of `in`
+   * (for checkbox answers: when any checked value is in `in`). Hidden fields
+   * are not required and their answers are dropped on submit.
+   */
+  showIf?: { field: string; in: string[] }
 }
 
 export interface Form {

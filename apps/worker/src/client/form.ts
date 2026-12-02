@@ -10,6 +10,13 @@
  * URL format: https://liff.line.me/{LIFF_ID}?page=form&id={FORM_ID}
  */
 
+import {
+  evaluateFormVisibility,
+  formHasConditions,
+  wrapFormFieldHtml,
+  type FormFieldShowIf,
+} from '../lib/form-visibility.js';
+
 declare const liff: {
   init(config: { liffId: string }): Promise<void>;
   isLoggedIn(): boolean;
@@ -21,7 +28,7 @@ declare const liff: {
 };
 
 const UUID_STORAGE_KEY = 'lh_uuid';
-const FORM_VERSION = '2.1.0'; // cache buster
+const FORM_VERSION = '2.2.0'; // cache buster
 
 interface FormField {
   name: string;
@@ -31,6 +38,8 @@ interface FormField {
   options?: string[];
   placeholder?: string;
   columns?: number;
+  /** Show this field only when another field's answer is one of `in`. */
+  showIf?: FormFieldShowIf;
 }
 
 interface FormDef {
@@ -143,7 +152,11 @@ function getApp(): HTMLElement {
 
 // ========== Field Rendering ==========
 
-function renderField(field: FormField): string {
+function renderField(field: FormField, hidden = false): string {
+  return wrapFormFieldHtml(field.name, renderFieldInner(field), hidden);
+}
+
+function renderFieldInner(field: FormField): string {
   const required = field.required ? ' required' : '';
   const placeholder = field.placeholder ? ` placeholder="${escapeHtml(field.placeholder)}"` : '';
   const requiredMark = field.required ? '<span class="required-mark">*</span>' : '';
@@ -151,7 +164,6 @@ function renderField(field: FormField): string {
   // If this is an x_username field, render a fuzzy-search autocomplete input
   if (field.name === 'x_username') {
     return `
-      <div class="form-field">
         <label class="form-label" for="field-${escapeHtml(field.name)}">
           ${escapeHtml(field.label)}${requiredMark}
         </label>
@@ -169,7 +181,6 @@ function renderField(field: FormField): string {
         </div>
         <div class="x-conditions" id="x-conditions" hidden></div>
         <p class="x-conditions-result" id="x-conditions-result" hidden></p>
-      </div>
     `;
   }
 
@@ -238,13 +249,56 @@ function renderField(field: FormField): string {
   }
 
   return `
-    <div class="form-field">
       <label class="form-label" for="field-${escapeHtml(field.name)}">
         ${escapeHtml(field.label)}${requiredMark}
       </label>
       ${inputHtml}
-    </div>
   `;
+}
+
+// ========== Conditional Display (showIf) ==========
+
+/** Reads one field's current answer from the DOM (same shape as the submit payload). */
+function readFieldAnswer(field: FormField): string | string[] {
+  if (field.type === 'checkbox') {
+    return Array.from(
+      document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]:checked`),
+    ).map((el) => el.value);
+  }
+  if (field.type === 'radio') {
+    return document.querySelector<HTMLInputElement>(`input[name="${field.name}"]:checked`)?.value ?? '';
+  }
+  return document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+    `[name="${field.name}"]`,
+  )?.value ?? '';
+}
+
+/** Names of fields currently hidden by `showIf`, evaluated against the live answers. */
+function hiddenFieldNames(): Set<string> {
+  const { formDef } = state;
+  if (!formDef || !formHasConditions(formDef.fields)) return new Set();
+  const answers: Record<string, unknown> = {};
+  for (const field of formDef.fields) answers[field.name] = readFieldAnswer(field);
+  return evaluateFormVisibility(formDef.fields, answers).hiddenNames;
+}
+
+/** Re-evaluates every field's visibility and toggles `hidden` on its wrapper. */
+function refreshFieldVisibility(): void {
+  const hidden = hiddenFieldNames();
+  document.querySelectorAll<HTMLElement>('.form-field[data-field-name]').forEach((wrapper) => {
+    const name = wrapper.dataset.fieldName ?? '';
+    wrapper.hidden = hidden.has(name);
+  });
+}
+
+function attachVisibilityEvents(): void {
+  const { formDef } = state;
+  if (!formDef || !formHasConditions(formDef.fields)) return;
+  for (const id of ['survey-form', 'liff-form']) {
+    const form = document.getElementById(id);
+    form?.addEventListener('change', refreshFieldVisibility);
+    form?.addEventListener('input', refreshFieldVisibility);
+  }
 }
 
 // ========== Styles ==========
@@ -451,8 +505,19 @@ function render(): void {
   const xUsernameField = formDef.fields.find((f) => f.name === 'x_username');
   const hasTwoPages = !!xUsernameField && formDef.hasSubmitWebhook;
 
-  const surveyFieldsHtml = surveyFields.map(renderField).join('');
-  const xFieldHtml = xUsernameField ? renderField(xUsernameField) : '';
+  // Initial visibility with every field still unanswered, so conditional
+  // fields start hidden without a flash. refreshFieldVisibility() re-checks
+  // against the live DOM right after mounting.
+  const initialHidden = formHasConditions(formDef.fields)
+    ? evaluateFormVisibility(
+        formDef.fields,
+        Object.fromEntries(formDef.fields.map((f) => [f.name, f.type === 'checkbox' ? [] : ''])),
+      ).hiddenNames
+    : new Set<string>();
+  const renderWithVisibility = (f: FormField) => renderField(f, initialHidden.has(f.name));
+
+  const surveyFieldsHtml = surveyFields.map(renderWithVisibility).join('');
+  const xFieldHtml = xUsernameField ? renderWithVisibility(xUsernameField) : '';
 
   if (hasTwoPages) {
     // ─── 2-page layout ───
@@ -487,9 +552,10 @@ function render(): void {
     document.getElementById('survey-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
 
-      // Validate survey fields
+      // Validate survey fields (fields hidden by showIf are skipped)
+      const hidden = hiddenFieldNames();
       for (const field of surveyFields) {
-        if (!field.required) continue;
+        if (!field.required || hidden.has(field.name)) continue;
         if (field.type === 'checkbox') {
           const checked = document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]:checked`);
           if (checked.length === 0) {
@@ -518,6 +584,7 @@ function render(): void {
 
       const surveyData: Record<string, unknown> = {};
       for (const field of surveyFields) {
+        if (hidden.has(field.name)) continue;
         if (field.type === 'checkbox') {
           surveyData[field.name] = Array.from(document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]:checked`)).map((el) => el.value);
         } else if (field.type === 'radio') {
@@ -557,7 +624,7 @@ function render(): void {
     attachFormEvents();
   } else {
     // ─── Single page layout (original) ───
-    const fieldsHtml = formDef.fields.map(renderField).join('');
+    const fieldsHtml = formDef.fields.map(renderWithVisibility).join('');
     app.innerHTML = `
       <div class="form-page">
         <div class="form-header">
@@ -936,8 +1003,11 @@ function collectFormData(): Record<string, unknown> {
   if (!formDef) return {};
 
   const result: Record<string, unknown> = {};
+  // Answers to fields hidden by showIf are not sent (the server drops them too).
+  const hidden = hiddenFieldNames();
 
   for (const field of formDef.fields) {
+    if (hidden.has(field.name)) continue;
     if (field.type === 'checkbox') {
       const checked = Array.from(
         document.querySelectorAll<HTMLInputElement>(
@@ -964,9 +1034,10 @@ function collectFormData(): Record<string, unknown> {
 function validateForm(): string | null {
   const { formDef } = state;
   if (!formDef) return null;
+  const hidden = hiddenFieldNames();
 
   for (const field of formDef.fields) {
-    if (!field.required) continue;
+    if (!field.required || hidden.has(field.name)) continue;
 
     if (field.type === 'checkbox') {
       const checked = document.querySelectorAll<HTMLInputElement>(
@@ -1408,6 +1479,8 @@ function attachFormEvents(): void {
     void submitForm();
   });
   attachXAutocomplete();
+  attachVisibilityEvents();
+  if (state.formDef && formHasConditions(state.formDef.fields)) refreshFieldVisibility();
 }
 
 // ========== Init ==========

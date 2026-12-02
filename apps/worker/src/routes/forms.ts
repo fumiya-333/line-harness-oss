@@ -27,6 +27,7 @@ import type {
 } from '@line-crm/db';
 import type { Env } from '../index.js';
 import { awardActivityMileage } from '../services/activity-mileage.js';
+import { evaluateFormVisibility } from '../lib/form-visibility.js';
 
 const forms = new Hono<Env>();
 
@@ -442,15 +443,26 @@ forms.post('/api/forms/:id/submit', async (c) => {
     }
     const friendId = friend.id;
 
-    // Validate required fields
     const fields = JSON.parse(form.fields || '[]') as Array<{
       name: string;
       label: string;
       type: string;
       required?: boolean;
+      showIf?: unknown;
     }>;
 
-    for (const field of fields) {
+    // Conditional display (showIf): evaluated against the submitted answers.
+    // Answers to fields whose condition is not met are dropped before anything
+    // reads submissionData (storage, webhook, metadata, reply), even if the
+    // client sent them. Forms without showIf hide nothing.
+    const visibility = evaluateFormVisibility(fields, submissionData);
+    for (const name of visibility.hiddenNames) {
+      delete submissionData[name];
+    }
+
+    // Validate required fields (hidden fields are not required)
+    for (const [index, field] of fields.entries()) {
+      if (!visibility.visible[index]) continue;
       if (field.required) {
         const val = submissionData[field.name];
         if (val === undefined || val === null || val === '') {
