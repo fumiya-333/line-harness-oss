@@ -1395,6 +1395,9 @@ CREATE INDEX IF NOT EXISTS idx_users_phone ON users (phone);
 CREATE INDEX IF NOT EXISTS idx_webinar_comments_webinar
   ON webinar_comments (webinar_id, at_seconds);
 
+CREATE INDEX IF NOT EXISTS idx_webinar_ctas_form
+  ON webinar_ctas (form_id);
+
 CREATE INDEX IF NOT EXISTS idx_webinar_ctas_webinar
   ON webinar_ctas (webinar_id, at_seconds);
 

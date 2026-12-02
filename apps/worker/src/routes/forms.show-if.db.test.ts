@@ -112,14 +112,22 @@ function setup(initialFields: unknown[] = plainFields) {
   const publicFlag = async () =>
     ((await (await json('GET', '/api/forms/form-1')).json()) as { data: { showIfEnabled: boolean } }).data
       .showIfEnabled;
-  const submit = (data: Record<string, unknown>) => json('POST', '/api/forms/form-1/submit', { data });
+  const currentFormVersion = async () =>
+    ((await (await json('GET', '/api/forms/form-1')).json()) as { data: { formVersion: string } }).data
+      .formVersion;
+  // Like a LIFF screen opened just now (current formVersion), unless a mark
+  // (or null = none, like the webinar player) is given.
+  const submit = async (data: Record<string, unknown>, formVersion?: string | null) => {
+    const mark = formVersion === undefined ? await currentFormVersion() : formVersion;
+    return json('POST', '/api/forms/form-1/submit', mark === null ? { data } : { data, formVersion: mark });
+  };
   const savedData = () =>
     (sqlite.prepare('SELECT data FROM form_submissions ORDER BY created_at').all() as Array<{ data: string }>)
       .map((r) => JSON.parse(r.data) as Record<string, unknown>);
   const setInterleave = (fn: () => Promise<void>) => { interleave = fn; };
   // webinar_ctas has no FK to a real webinar row in this fixture otherwise.
   sqlite.exec('PRAGMA foreign_keys = OFF');
-  return { sqlite, putForm, linkCta, publicFlag, submit, savedData, setInterleave };
+  return { sqlite, putForm, linkCta, publicFlag, submit, savedData, setInterleave, currentFormVersion };
 }
 
 describe('PUT /api/forms/:id is the unconditional update of 9c089f1 again', () => {
@@ -202,5 +210,55 @@ describe('the run-time decision turns showIf off when a webinar CTA slips throug
     const res = await submit({ topic: 'AI活用' });
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: string }).error).toBe('学びたい言語 は必須項目です');
+  });
+});
+
+describe('a screen left open while the definition changes (DA round 5, M1)', () => {
+  const CHANGED = 'フォームが更新されました。開き直してください';
+  const insertCta = (sqlite: ReturnType<typeof setup>['sqlite']) =>
+    sqlite.prepare(
+      `INSERT INTO webinar_ctas (id, webinar_id, at_seconds, kind, title, button_label, form_id, created_at, updated_at)
+       VALUES ('cta-1', 'w1', 60, 'form', '個別相談', '申し込む', 'form-1', 'now', 'now')`,
+    ).run();
+
+  test('webinar player opened with every field; CTA removed and showIf added; its submit is 409 and nothing is lost silently', async () => {
+    const { sqlite, putForm, publicFlag, submit, savedData } = setup();
+    insertCta(sqlite);
+    // The webinar player shows every field and sends no formVersion.
+    const answers = { topic: 'AI活用', language: 'Python' };
+
+    // The admin unlinks the CTA, then adds showIf (both accepted).
+    sqlite.prepare('DELETE FROM webinar_ctas').run();
+    expect((await putForm({ fields: showIfFields })).status).toBe(200);
+    expect(await publicFlag()).toBe(true);
+
+    const res = await submit(answers, null);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe(CHANGED);
+    expect(savedData()).toEqual([]);
+  });
+
+  test('LIFF screen opened while showIf was on; a CTA gets linked; its submit is 409', async () => {
+    const { sqlite, submit, savedData, currentFormVersion } = setup(showIfFields);
+    const mark = await currentFormVersion();
+    insertCta(sqlite);
+
+    const res = await submit({ topic: 'AI活用' }, mark);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe(CHANGED);
+    expect(savedData()).toEqual([]);
+  });
+
+  test('LIFF screen opened before a fields edit; its submit is 409; reopening works', async () => {
+    const { putForm, submit, savedData, currentFormVersion } = setup(showIfFields);
+    const staleMark = await currentFormVersion();
+    await new Promise((r) => setTimeout(r, 2)); // updated_at has millisecond resolution
+    expect((await putForm({ fields: [...showIfFields, { name: 'memo', label: 'メモ', type: 'text' }] })).status).toBe(200);
+
+    expect((await submit({ topic: 'AI活用' }, staleMark)).status).toBe(409);
+    expect(savedData()).toEqual([]);
+    // Reopened screen (fresh mark) goes through.
+    expect((await submit({ topic: 'AI活用' })).status).toBe(201);
+    expect(savedData()).toEqual([{ topic: 'AI活用' }]);
   });
 });

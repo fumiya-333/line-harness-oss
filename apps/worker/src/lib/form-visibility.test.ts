@@ -10,7 +10,7 @@ import {
   validateAnswerOptions,
   validateAnswerShapes,
   validateFieldConditions,
-  wrapFormFieldHtml,
+  formFieldWrapperAttrs,
 } from './form-visibility.js';
 
 const consultationFields = [
@@ -466,21 +466,34 @@ describe('validateAnswerShapes (submit-time check on showIf forms)', () => {
 });
 
 
-describe('wrapFormFieldHtml', () => {
-  test('wraps a field with data-field-name and no hidden attribute when shown', () => {
-    const html = wrapFormFieldHtml('topic', '<label>テーマ</label>', false);
-    expect(html).toContain('<div class="form-field" data-field-name="topic">');
-    expect(html).toContain('<label>テーマ</label>');
-    expect(html).not.toContain(' hidden');
-  });
-
-  test('adds the hidden attribute when the field starts hidden', () => {
-    expect(wrapFormFieldHtml('ai_tools', '', true))
-      .toContain('<div class="form-field" data-field-name="ai_tools" hidden>');
+describe('formFieldWrapperAttrs', () => {
+  test('adds data-field-name, and hidden when the field starts hidden', () => {
+    expect(formFieldWrapperAttrs('topic', false)).toBe(' data-field-name="topic"');
+    expect(formFieldWrapperAttrs('ai_tools', true)).toBe(' data-field-name="ai_tools" hidden');
   });
 
   test('escapes the field name in the attribute', () => {
-    expect(wrapFormFieldHtml('a"b<c>&', '', false))
-      .toContain('data-field-name="a&quot;b&lt;c&gt;&amp;"');
+    expect(formFieldWrapperAttrs('a"b<c>&', false)).toBe(' data-field-name="a&quot;b&lt;c&gt;&amp;"');
+  });
+
+  test('a field without a string name gets no attributes (and does not throw)', () => {
+    expect(formFieldWrapperAttrs(undefined, false)).toBe('');
+    expect(formFieldWrapperAttrs(null, true)).toBe('');
+    expect(formFieldWrapperAttrs(5, false)).toBe('');
   });
 });
+
+describe('fields without a string name', () => {
+  test('are never conditional and cannot be referred to', () => {
+    const fields = [
+      { label: '備考', type: 'text', showIf: { field: 'topic', in: ['x'] } }, // no name
+      { name: 'topic', type: 'radio' },
+      { name: 'b', type: 'text', showIf: { field: 'undefined', in: [''] } },
+    ];
+    const result = evaluateFormVisibility(fields, {});
+    expect(result.visible[0]).toBe(true);
+    // 'undefined' is not a field name, so b's showIf fails open.
+    expect(result.visible[2]).toBe(true);
+  });
+});
+

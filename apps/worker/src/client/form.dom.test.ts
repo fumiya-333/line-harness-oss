@@ -6,6 +6,8 @@
  */
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { evaluateFormVisibility } from '../lib/form-visibility.js';
+import { LEGACY_RENDER_FORMS } from './__fixtures__/legacy-render-forms.js';
+import { LEGACY_RENDER_9C089F1 } from './__fixtures__/legacy-render-9c089f1.js';
 
 interface FetchCall {
   url: string;
@@ -68,7 +70,10 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-async function mountForm(def: ReturnType<typeof formDef>) {
+async function mountForm(
+  def: ReturnType<typeof formDef>,
+  submitResponse: () => Response = () => jsonResponse({ success: true, data: { id: 's-1' } }, 201),
+) {
   document.body.innerHTML = '<div id="app"></div>';
   window.scrollTo = vi.fn() as unknown as typeof window.scrollTo;
   const calls: FetchCall[] = [];
@@ -82,7 +87,7 @@ async function mountForm(def: ReturnType<typeof formDef>) {
     if (url.includes('/verify?')) {
       return jsonResponse({ success: true, data: { eligible: true, conditions: [] } });
     }
-    if (url.endsWith('/submit')) return jsonResponse({ success: true, data: { id: 's-1' } }, 201);
+    if (url.endsWith('/submit')) return submitResponse();
     return jsonResponse({ success: true });
   }));
   vi.stubGlobal('liff', {
@@ -101,9 +106,15 @@ async function mountForm(def: ReturnType<typeof formDef>) {
   return { calls };
 }
 
+/**
+ * The `.form-field` wrapper of a field. With showIf it carries
+ * data-field-name; without (9c089f1 markup) it is found through the input.
+ */
 function wrapper(name: string): HTMLElement {
-  const found = Array.from(document.querySelectorAll<HTMLElement>('[data-field-name]'))
-    .find((el) => el.dataset.fieldName === name);
+  const found =
+    Array.from(document.querySelectorAll<HTMLElement>('[data-field-name]'))
+      .find((el) => el.dataset.fieldName === name) ??
+    (document.getElementsByName(name)[0]?.closest('.form-field') as HTMLElement | null);
   if (!found) throw new Error(`no wrapper for ${name}`);
   return found;
 }
@@ -217,9 +228,10 @@ describe('LIFF form conditional display (single page)', () => {
       { name: 'memo', label: 'メモ', type: 'textarea' },
     ]));
 
+    // 9c089f1 markup: plain .form-field wrappers, no data-field-name / hidden.
     const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field'));
-    expect(wrappers.map((w) => w.dataset.fieldName)).toEqual(['name', 'tags', 'memo']);
-    expect(wrappers.every((w) => !w.hidden && !w.hasAttribute('hidden'))).toBe(true);
+    expect(wrappers).toHaveLength(3);
+    expect(wrappers.every((w) => w.attributes.length === 1 && w.className === 'form-field')).toBe(true);
 
     typeInto('name', '山田太郎');
     submitForm('liff-form');
@@ -258,9 +270,9 @@ describe('LIFF form conditional display: scope', () => {
 
     // Two-page X-Link layout, every wrapper shown.
     expect(document.getElementById('survey-form')).not.toBeNull();
-    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field[data-field-name]'));
-    expect(wrappers.map((w) => w.dataset.fieldName)).toEqual(['topic', 'language', 'x_username']);
-    expect(wrappers.every((w) => !w.hasAttribute('hidden'))).toBe(true);
+    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field'));
+    expect(wrappers).toHaveLength(3);
+    expect(wrappers.every((w) => w.attributes.length === 1 && !w.hasAttribute('hidden'))).toBe(true);
 
     chooseRadio('topic', 'AI活用');
     expect(wrapper('language').hidden).toBe(false);
@@ -306,8 +318,9 @@ describe('the screen follows only the server flag', () => {
   test('showIfEnabled: false (e.g. a webinar CTA links the form): every field is shown, required and sent', async () => {
     const { calls } = await mountForm(formDef(consultationFields, { showIfEnabled: false }));
 
-    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field[data-field-name]'));
-    expect(wrappers.every((w) => !w.hasAttribute('hidden'))).toBe(true);
+    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field'));
+    expect(wrappers).toHaveLength(4);
+    expect(wrappers.every((w) => w.attributes.length === 1 && !w.hasAttribute('hidden'))).toBe(true);
 
     typeInto('name', '山田太郎');
     chooseRadio('topic', 'AI活用');
@@ -330,9 +343,9 @@ describe('the screen follows only the server flag', () => {
     const def: Record<string, unknown> = formDef(consultationFields);
     delete def.showIfEnabled;
     await mountForm(def as ReturnType<typeof formDef>);
-    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field[data-field-name]'));
+    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field'));
     expect(wrappers).toHaveLength(4);
-    expect(wrappers.every((w) => !w.hasAttribute('hidden'))).toBe(true);
+    expect(wrappers.every((w) => w.attributes.length === 1 && !w.hasAttribute('hidden'))).toBe(true);
     chooseRadio('topic', 'AI活用');
     expect(wrapper('language').hidden).toBe(false);
   });
@@ -406,4 +419,88 @@ describe('payloads are unchanged from before showIf when showIf is off (9c089f1)
     await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1), { timeout: 8000 });
     expect(submitCalls(calls)[0].raw).toBe('{"data":{"q1":"A","note":" memo ","x_username":"alice"}}');
   }, 15000);
+});
+
+describe('rendering is identical to 9c089f1 when showIf does not take effect', () => {
+  const app = () => document.getElementById('app')!.innerHTML;
+
+  test.each(Object.keys(LEGACY_RENDER_FORMS) as Array<keyof typeof LEGACY_RENDER_FORMS>)(
+    '%s: same HTML as 9c089f1 (showIfEnabled: false)',
+    async (key) => {
+      await mountForm({ ...LEGACY_RENDER_FORMS[key], showIfEnabled: false } as unknown as ReturnType<typeof formDef>);
+      expect(app()).toBe(LEGACY_RENDER_9C089F1[key]);
+    },
+  );
+
+  test.each(Object.keys(LEGACY_RENDER_FORMS) as Array<keyof typeof LEGACY_RENDER_FORMS>)(
+    '%s: same HTML as 9c089f1 (older server without the flag)',
+    async (key) => {
+      await mountForm({ ...LEGACY_RENDER_FORMS[key] } as unknown as ReturnType<typeof formDef>);
+      expect(app()).toBe(LEGACY_RENDER_9C089F1[key]);
+    },
+  );
+
+  test('a field without a name on a form where showIf takes effect: renders and stays shown', async () => {
+    const { calls } = await mountForm(formDef([
+      { name: 'topic', label: 'テーマ', type: 'radio', options: ['A', 'B'] },
+      { label: '備考', type: 'text' },
+      { name: null, label: '番号', type: 'number' },
+      { name: 'b_only', label: 'B用', type: 'text', showIf: { field: 'topic', in: ['B'] } },
+    ]));
+
+    const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.form-field'));
+    expect(wrappers).toHaveLength(4);
+    // Unnamed fields get no data-field-name, so they are never hidden.
+    expect(wrappers.map((w) => w.dataset.fieldName ?? null)).toEqual(['topic', null, null, 'b_only']);
+    expect(wrappers[1].hidden).toBe(false);
+    expect(wrappers[3].hidden).toBe(true);
+    chooseRadio('topic', 'B');
+    expect(wrappers[1].hidden).toBe(false);
+    expect(wrappers[3].hidden).toBe(false);
+
+    typeInto('b_only', 'b');
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+  });
+});
+
+describe('formVersion on the screen', () => {
+  const CHANGED = 'フォームが更新されました。開き直してください';
+
+  test('with showIf on, the screen sends back the formVersion it was built from', async () => {
+    const { calls } = await mountForm(formDef(consultationFields, { formVersion: 'v1:1:2026-08-01T00:00:00+09:00' }));
+    typeInto('name', '山田太郎');
+    chooseRadio('topic', 'AI活用');
+    typeInto('ai_tools', 'Claude');
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+    expect(submitCalls(calls)[0].body).toEqual({
+      data: { name: '山田太郎', topic: 'AI活用', ai_tools: 'Claude' },
+      formVersion: 'v1:1:2026-08-01T00:00:00+09:00',
+    });
+  });
+
+  test('with showIf off, no formVersion is sent (same request as 9c089f1)', async () => {
+    const { calls } = await mountForm(formDef([
+      { name: 'name', label: 'お名前', type: 'text', required: true },
+    ], { formVersion: 'v1:0:2026-08-01T00:00:00+09:00' }));
+    typeInto('name', '山田太郎');
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(submitCalls(calls)).toHaveLength(1));
+    expect(submitCalls(calls)[0].raw).toBe('{"data":{"name":"山田太郎"}}');
+  });
+
+  test('a 409 shows the server message as is and keeps the answers on screen', async () => {
+    await mountForm(
+      formDef(consultationFields, { formVersion: 'v1:1:old' }),
+      () => jsonResponse({ success: false, error: CHANGED }, 409),
+    );
+    typeInto('name', '山田太郎');
+    chooseRadio('topic', 'AI活用');
+    typeInto('ai_tools', 'Claude');
+    submitForm('liff-form');
+    await vi.waitFor(() => expect(document.querySelector('.form-error-msg')?.textContent).toBe(CHANGED));
+    expect((document.getElementsByName('ai_tools')[0] as HTMLInputElement).value).toBe('Claude');
+    expect((document.getElementById('submitBtn') as HTMLButtonElement).disabled).toBe(false);
+  });
 });

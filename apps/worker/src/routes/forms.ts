@@ -156,11 +156,25 @@ async function showIfEnabledFor(db: D1Database, form: DbForm, fields: unknown[])
   return conditionsEnabled(fields, { hasSubmitWebhook, usedByWebinar });
 }
 
+/** Message returned (409) when the screen was built from an outdated definition. */
+const FORM_CHANGED_MESSAGE = 'フォームが更新されました。開き直してください';
+
+/**
+ * Mark of the definition a LIFF screen was built from: whether showIf took
+ * effect and the form's updated_at. Returned by the public GET and sent back
+ * on submit. Any showIf-relevant change alters it: fields / webhook edits
+ * bump updated_at, and a webinar CTA linked or unlinked flips the bit.
+ */
+function formVersionMark(form: DbForm, showIfEnabled: boolean): string {
+  return `v1:${showIfEnabled ? 1 : 0}:${form.updated_at}`;
+}
+
 function serializePublicForm(
   row: DbForm,
   consultationWebinarSlug: string | null = null,
   showIfEnabled = false,
 ) {
+  const formVersion = formVersionMark(row, showIfEnabled);
   return {
     id: row.id,
     name: row.name,
@@ -177,6 +191,9 @@ function serializePublicForm(
     // The server's run-time decision (showIfEnabledFor). The LIFF client
     // follows only this flag; older clients ignore it and show every field.
     showIfEnabled,
+    // Sent back on submit; a showIf form refuses answers built from another
+    // version of the definition (409, FORM_CHANGED_MESSAGE).
+    formVersion,
     ...publicWebhookConfig(row),
   };
 }
@@ -553,6 +570,8 @@ forms.post('/api/forms/:id/submit', async (c) => {
     const body = await c.req.json<{
       data?: Record<string, unknown>;
       trackedLinkId?: string;
+      /** formVersion from the public GET the screen was built from (LIFF, showIf forms only). */
+      formVersion?: unknown;
     }>();
 
     const submissionData = body.data ?? {};
@@ -581,6 +600,19 @@ forms.post('/api/forms/:id/submit', async (c) => {
     // behaves exactly as before: nothing is dropped, every required field is
     // required — even if the screen was opened while showIf was on.
     const showIfEnabled = Array.isArray(fields) && (await showIfEnabledFor(c.env.DB, form, fields));
+
+    // The definition the screen was built from must still be the current one
+    // when showIf is involved: either it takes effect now, or the screen was
+    // built while it did (mark "v1:1:…"). Otherwise answers could be judged
+    // against conditions the person never saw. Nothing is saved; reopening
+    // the form loads the current definition. Forms without showIf (and
+    // screens that never used it, e.g. the webinar player or older LIFF
+    // screens) do not send or need the mark, exactly as before.
+    const sentMark = typeof body.formVersion === 'string' ? body.formVersion : null;
+    const screenUsedShowIf = sentMark !== null && sentMark.startsWith('v1:1:');
+    if ((showIfEnabled || screenUsedShowIf) && sentMark !== formVersionMark(form, showIfEnabled)) {
+      return c.json({ success: false, error: FORM_CHANGED_MESSAGE }, 409);
+    }
     let visible: boolean[] | null = null;
     if (showIfEnabled) {
       // Every answer sent for a defined field must have its type's shape

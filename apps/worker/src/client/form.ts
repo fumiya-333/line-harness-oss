@@ -12,7 +12,7 @@
 
 import {
   evaluateFormVisibility,
-  wrapFormFieldHtml,
+  formFieldWrapperAttrs,
   type FormFieldShowIf,
 } from '../lib/form-visibility.js';
 
@@ -56,6 +56,8 @@ interface FormDef {
   consultationWebinarSlug?: string | null;
   /** Server's run-time decision whether showIf takes effect (absent on old servers). */
   showIfEnabled?: boolean;
+  /** Mark of this definition; sent back on submit when showIf takes effect. */
+  formVersion?: string;
 }
 
 interface ConsultationSlot {
@@ -124,11 +126,17 @@ const state: FormState = {
 // Replier pool loading state (shared between renderFormPage and attachXAutocomplete)
 let _replierPoolReady = false;
 
+/**
+ * On a screen where showIf takes effect, quotes are escaped too (values go
+ * into "..." attributes and field names are matched exactly). Otherwise the
+ * output is exactly that of 9c089f1, so forms without showIf render as before.
+ */
+let escapeQuotes = false;
+
 function escapeHtml(str: string): string {
   const div = document.createElement('div');
   div.textContent = str;
-  // innerHTML does not escape quotes; values also go into "..." attributes.
-  return div.innerHTML.replace(/"/g, '&quot;');
+  return escapeQuotes ? div.innerHTML.replace(/"/g, '&quot;') : div.innerHTML;
 }
 
 function apiCall(path: string, options?: RequestInit): Promise<Response> {
@@ -154,11 +162,11 @@ function getApp(): HTMLElement {
 
 // ========== Field Rendering ==========
 
-function renderField(field: FormField, hidden = false): string {
-  return wrapFormFieldHtml(field.name, renderFieldInner(field), hidden);
-}
-
-function renderFieldInner(field: FormField): string {
+/**
+ * `wrapperAttrs` goes into the field's `<div class="form-field">`. It is ''
+ * unless showIf takes effect, so the HTML is byte-for-byte that of 9c089f1.
+ */
+function renderField(field: FormField, wrapperAttrs = ''): string {
   const required = field.required ? ' required' : '';
   const placeholder = field.placeholder ? ` placeholder="${escapeHtml(field.placeholder)}"` : '';
   const requiredMark = field.required ? '<span class="required-mark">*</span>' : '';
@@ -166,6 +174,7 @@ function renderFieldInner(field: FormField): string {
   // If this is an x_username field, render a fuzzy-search autocomplete input
   if (field.name === 'x_username') {
     return `
+      <div class="form-field"${wrapperAttrs}>
         <label class="form-label" for="field-${escapeHtml(field.name)}">
           ${escapeHtml(field.label)}${requiredMark}
         </label>
@@ -183,6 +192,7 @@ function renderFieldInner(field: FormField): string {
         </div>
         <div class="x-conditions" id="x-conditions" hidden></div>
         <p class="x-conditions-result" id="x-conditions-result" hidden></p>
+      </div>
     `;
   }
 
@@ -251,10 +261,12 @@ function renderFieldInner(field: FormField): string {
   }
 
   return `
+    <div class="form-field"${wrapperAttrs}>
       <label class="form-label" for="field-${escapeHtml(field.name)}">
         ${escapeHtml(field.label)}${requiredMark}
       </label>
       ${inputHtml}
+    </div>
   `;
 }
 
@@ -510,6 +522,7 @@ function injectStyles(): void {
 function render(): void {
   const { formDef, profile } = state;
   if (!formDef) return;
+  escapeQuotes = showIfEnabled(formDef);
 
   injectStyles();
   const app = getApp();
@@ -534,7 +547,10 @@ function render(): void {
         Object.fromEntries(formDef.fields.map((f) => [f.name, f.type === 'checkbox' ? [] : ''])),
       ).hiddenNames
     : new Set<string>();
-  const renderWithVisibility = (f: FormField) => renderField(f, initialHidden.has(f.name));
+  // Wrapper attributes only where showIf takes effect; otherwise '' so the
+  // HTML is exactly that of 9c089f1 (including fields without a name).
+  const renderWithVisibility = (f: FormField) =>
+    renderField(f, showIfEnabled(formDef) ? formFieldWrapperAttrs(f.name, initialHidden.has(f.name)) : '');
 
   const surveyFieldsHtml = surveyFields.map(renderWithVisibility).join('');
   const xFieldHtml = xUsernameField ? renderWithVisibility(xUsernameField) : '';
@@ -1145,6 +1161,10 @@ async function submitForm(): Promise<void> {
     }
 
     const body: Record<string, unknown> = { data };
+    // With showIf, the server checks that the answers were built from the
+    // current definition (409 otherwise). Not sent when showIf is off, so the
+    // request is exactly that of 9c089f1 there.
+    if (showIfEnabled(state.formDef) && state.formDef.formVersion) body.formVersion = state.formDef.formVersion;
     if (state.refTrackedLinkId) body.trackedLinkId = state.refTrackedLinkId;
     console.log('Submitting to:', `/api/forms/${state.formDef.id}/submit`);
 
@@ -1158,7 +1178,9 @@ async function submitForm(): Promise<void> {
       const errText = await res.text().catch(() => '');
       let errMsg = '送信に失敗しました';
       try { const errData = JSON.parse(errText); errMsg = errData.error || errMsg; } catch { errMsg = errText || errMsg; }
-      throw new Error(`${res.status}: ${errMsg}`);
+      // 409: the form changed since this screen was opened; show the server's
+      // "reopen the form" message as is.
+      throw new Error(res.status === 409 ? errMsg : `${res.status}: ${errMsg}`);
     }
 
     if (state.formDef.consultationWebinarSlug) {

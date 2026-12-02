@@ -145,14 +145,26 @@ function app(asAdmin = false) {
   return a;
 }
 
-function submit(bindings: Env['Bindings'], data: Record<string, unknown>) {
+/** The mark the public GET hands to a LIFF screen right now. */
+async function currentFormVersion(bindings: Env['Bindings']): Promise<string> {
+  const res = await app().request('/api/forms/form-1', {}, bindings);
+  return ((await res.json()) as { data: { formVersion: string } }).data.formVersion;
+}
+
+/** POST submit. Like a LIFF screen opened just now, it sends the current formVersion. */
+async function submit(
+  bindings: Env['Bindings'],
+  data: Record<string, unknown>,
+  formVersion?: string | null,
+) {
+  const mark = formVersion === undefined ? await currentFormVersion(bindings) : formVersion;
   return app().request('/api/forms/form-1/submit', {
     method: 'POST',
     headers: {
       Authorization: 'Bearer valid-line-id-token',
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ data }),
+    body: JSON.stringify(mark === null ? { data } : { data, formVersion: mark }),
   }, bindings);
 }
 
@@ -800,6 +812,73 @@ describe('run-time decision: showIfEnabled (server is the source of truth)', () 
     const ok = await submit(bindings, all);
     expect(ok.status).toBe(201);
     expect(savedSubmission()).toEqual(all);
+  });
+});
+
+describe('formVersion: answers must come from the definition the screen showed', () => {
+  const CHANGED = 'フォームが更新されました。開き直してください';
+  const answers = { name: '山田太郎', topic: 'AI活用', ai_tools: 'Claude' };
+
+  test('the public GET returns a mark of the definition (showIf bit + updated_at)', async () => {
+    const { bindings } = env();
+    expect(await currentFormVersion(bindings)).toBe(`v1:1:${baseForm.updated_at}`);
+    mocks.getFormById.mockResolvedValue({
+      ...baseForm,
+      fields: JSON.stringify([{ name: 'name', label: 'お名前', type: 'text' }]),
+    });
+    expect(await currentFormVersion(bindings)).toBe(`v1:0:${baseForm.updated_at}`);
+  });
+
+  test('the current mark is accepted', async () => {
+    const { bindings } = env();
+    const res = await submit(bindings, answers, `v1:1:${baseForm.updated_at}`);
+    expect(res.status).toBe(201);
+  });
+
+  test.each([
+    ['a mark from an older definition', `v1:1:2026-07-01T00:00:00+09:00`],
+    ['a mark from when showIf was off', `v1:0:${baseForm.updated_at}`],
+    ['no mark (e.g. the webinar player or an older LIFF screen)', null],
+    ['a mark that is not a string', 123 as unknown as string],
+  ])('on a showIf form, %s → 409 and nothing is saved', async (_label, mark) => {
+    const { bindings, bind } = env();
+    const res = await submit(bindings, answers, mark);
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ success: false, error: CHANGED });
+    expect(mocks.createFormSubmission).not.toHaveBeenCalled();
+    expect(metadataWrites(bind)).toEqual([]);
+    expect(mocks.dispatchLineProxyLocally).not.toHaveBeenCalled();
+  });
+
+  test('a screen built while showIf was on gets 409 after showIf turned off (CTA linked)', async () => {
+    const { bindings } = env();
+    const mark = await currentFormVersion(bindings); // v1:1:…
+    mocks.isFormUsedByWebinar.mockResolvedValue(true); // now off
+    const res = await submit(bindings, answers, mark);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe(CHANGED);
+    expect(mocks.createFormSubmission).not.toHaveBeenCalled();
+  });
+
+  test('forms without showIf never look at the mark (as in 9c089f1)', async () => {
+    mocks.getFormById.mockResolvedValue({
+      ...baseForm,
+      fields: JSON.stringify([{ name: 'name', label: 'お名前', type: 'text', required: true }]),
+    });
+    const { bindings } = env();
+    expect((await submit(bindings, { name: '山田太郎' }, null)).status).toBe(201);
+    expect((await submit(bindings, { name: '山田太郎' }, 'v1:0:stale')).status).toBe(201);
+    expect((await submit(bindings, { name: '山田太郎' }, 'garbage')).status).toBe(201);
+  });
+
+  test('if the webinar-CTA lookup fails, submit is 500 and nothing is saved', async () => {
+    const { bindings, bind } = env();
+    mocks.isFormUsedByWebinar.mockRejectedValue(new Error('D1 unavailable'));
+    const res = await submit(bindings, answers, `v1:1:${baseForm.updated_at}`);
+    expect(res.status).toBe(500);
+    expect(mocks.createFormSubmission).not.toHaveBeenCalled();
+    expect(metadataWrites(bind)).toEqual([]);
+    expect(mocks.dispatchLineProxyLocally).not.toHaveBeenCalled();
   });
 });
 

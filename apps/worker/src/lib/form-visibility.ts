@@ -168,7 +168,9 @@ export function evaluateFormVisibility(
   const conditions: Array<FormFieldShowIf | null> = [];
   const parents: number[] = [];
   for (let i = 0; i < count; i++) {
-    const condition = parseShowIf(asObject(fields[i])?.showIf);
+    // A field without a string name cannot be told apart on screen or in the
+    // answers, so it is never conditional (always shown).
+    const condition = fieldName(fields[i]) === null ? null : parseShowIf(asObject(fields[i])?.showIf);
     const parent = condition ? firstIndexByName.get(condition.field) : undefined;
     // Missing target field → treat as unconditional (fail open).
     conditions.push(parent === undefined ? null : condition);
@@ -395,13 +397,12 @@ function escapeAttr(value: string): string {
 }
 
 /**
- * Builds the wrapper element for one rendered form field. The LIFF form
- * toggles `hidden` on it by `data-field-name` whenever an answer changes.
+ * Extra attributes for one field's wrapper element (`<div class="form-field"…>`)
+ * on a screen where showIf takes effect. The LIFF form toggles `hidden` on it
+ * by `data-field-name` whenever an answer changes. A field without a string
+ * name gets no attributes: it can neither be hidden nor be referred to.
  */
-export function wrapFormFieldHtml(name: string, innerHtml: string, hidden: boolean): string {
-  return `
-    <div class="form-field" data-field-name="${escapeAttr(name)}"${hidden ? ' hidden' : ''}>
-      ${innerHtml}
-    </div>
-  `;
+export function formFieldWrapperAttrs(name: unknown, hidden: boolean): string {
+  if (typeof name !== 'string') return '';
+  return ` data-field-name="${escapeAttr(name)}"${hidden ? ' hidden' : ''}`;
 }
