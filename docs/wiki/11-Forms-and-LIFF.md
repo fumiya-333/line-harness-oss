@@ -77,6 +77,7 @@ interface FormField {
   1. `fields` のどれかに `showIf` がある
   2. 送信 webhook（`onSubmitWebhookUrl`）が無い
   3. そのフォームを参照するウェビナー CTA（`webinar_ctas.form_id`）が無い
+  4. `fields` に同じ `name`（文字列）の項目が 2 つ以上ない（旧 worker で保存した定義や DB から取り込んだ定義にありうる。画面でもサーバでも同名の項目を区別できないため、9c089f1 と同じ動作にする）。このときサーバのログに `[forms] showIf disabled for form <id>: duplicate field names [...]; fix the form definition` を 1 行出す（フォーム ID と項目名だけ。回答や秘密は出さない）。定義を直せば効くようになる
 - 公開のフォーム取得（`GET /api/forms/:id`、LIFF 画面が読む）は、この判定結果を `showIfEnabled: true | false` で返す。LIFF のフォーム画面（`apps/worker/src/client/form.ts`）は**このフラグだけを見て**出し分ける（画面が webhook の有無などから自分で判定することはない）。フラグを知らない古い画面は全項目を出す。管理者向けの GET には含めない。
 - 送信（submit）も同じ関数で判定する。「効かない」なら、`showIf` 対応前とまったく同じ動作（全項目の必須検査、何も捨てない）。
 - 画面を開いてから送るまでの間に定義や状態が変わった場合は、次の「開いたままの画面」で 409 にする（何も保存しない）。
@@ -85,12 +86,13 @@ interface FormField {
 
 **開いたままの画面（`formVersion`）**
 
-- 公開 GET は、画面が使った定義の印 `formVersion`（`v1:<showIf が効くなら 1、効かないなら 0>:<フォームの updated_at>`）も返す。`fields` や webhook を変えると `updated_at` が変わり、ウェビナー CTA を付け外しすると先頭の 0/1 が変わる。
+- 公開 GET は、画面が使った定義の印 `formVersion`（`v2:<showIf が効くなら 1、効かないなら 0>:<ハッシュ>`）も返す。ハッシュは、`fields` をキーの順にそろえた JSON の SHA-256 の先頭 16 桁（表示と送信の判定はすべて `fields` から決まる）。`fields` を変えるとハッシュが変わり、webhook やウェビナー CTA の付け外しで `showIf` が効く・効かないが変わると先頭の 0/1 が変わる。
+- 回答の保存（`submit_count`・`updated_at` の更新）や、名前・説明など判定に関わらない編集では印は変わらない。同じ定義を開いた 2 人が順に送っても、どちらも通る。
 - LIFF 画面は、`showIf` が効くときだけ、submit に `formVersion` を付けて送る（効かないときは付けない。送る JSON は `showIf` 対応前と同じ）。
 - サーバは、次のどちらかのとき、送られてきた印が今の印と違う（または無い）なら、**何も保存せずに 409**（`フォームが更新されました。開き直してください`）を返す。画面はこの文をそのまま出す。
   - 今 `showIf` が効いている（例: ウェビナー画面を開いた後に CTA が外れて `showIf` が足された。ウェビナー画面や古い LIFF 画面は印を送らないので 409）。
-  - 画面が `showIf` の効いている状態で作られた（印が `v1:1:` で始まる）のに、その後に定義や状態が変わった（例: CTA が付いて効かなくなった）。
-- `showIf` の効かないフォームで、`showIf` を使わずに作られた画面（印が無い、または `v1:0:`）の送信では、印を見ない（`showIf` 対応前と同じ）。
+  - 画面が `showIf` の効いている状態で作られた（印が `v2:1:` で始まる）のに、その後に定義や状態が変わった（例: CTA が付いて効かなくなった）。
+- `showIf` の効かないフォームで、`showIf` を使わずに作られた画面（印が無い、または `v2:0:`）の送信では、印を見ない（`showIf` 対応前と同じ）。
 
 **書き込み時の拒否（早めに知らせるための補助）**
 
@@ -149,7 +151,7 @@ interface FormField {
 
 - `showIf` が効かないフォーム（`showIf` の無いフォーム、webhook かウェビナー CTA がある `showIf` のフォーム）では、LIFF 画面の描画（HTML。`name` の無い項目などの旧データも含む）、送る JSON、サーバの動作が `showIf` 対応前とまったく同じ。描画は 9c089f1 の画面で作った HTML と比べるテストで確かめている。
 - `showIf` が効く画面では、`name` が文字列でない項目も描画する。その項目は隠れず、条件の参照先にもならない。
-- 公開 GET と submit がウェビナー CTA の有無を調べるため、`webinar_ctas.form_id` に索引を足した（migration `073_webinar_ctas_form_index.sql`）。この問い合わせが失敗すると GET・submit は 500 になり、submit は何も保存しない。
+- 公開 GET と submit がウェビナー CTA の有無を調べるため、`webinar_ctas.form_id` に索引を足した（migration `073_webinar_ctas_form_index.sql`）。この問い合わせが失敗すると GET・submit は 500 になり（判定できないまま `showIfEnabled: false` で返すことはしない）、submit は何も保存しない。
 
 **デプロイの順序**
 

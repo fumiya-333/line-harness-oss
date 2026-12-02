@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'vitest';
 import {
+  canonicalJson,
   conditionsEnabled,
+  duplicateFieldNames,
   evaluateFormVisibility,
   formHasConditions,
   normalizeAnswer,
@@ -240,6 +242,29 @@ describe('scope: showIf only on one-page forms (no webhook, no webinar CTA)', ()
     expect(conditionsEnabled(consultationFields, { ...none, usedByWebinar: true })).toBe(false);
     expect(conditionsEnabled([{ name: 'a', type: 'text' }], none)).toBe(false);
     expect(conditionsEnabled([{ name: 'a', type: 'text', showIf: null }], none)).toBe(false);
+  });
+
+  test('conditionsEnabled is false when two fields share a string name', () => {
+    const none = { hasSubmitWebhook: false, usedByWebinar: false };
+    const dup = [
+      ...consultationFields,
+      { name: 'ai_tools', label: '2つ目', type: 'text', showIf: { field: 'topic', in: ['プログラミング'] } },
+    ];
+    expect(conditionsEnabled(dup, none)).toBe(false);
+    // Fields without a string name do not count as duplicates.
+    expect(conditionsEnabled([...consultationFields, { label: 'a' }, { label: 'b' }], none)).toBe(true);
+  });
+
+  test('duplicateFieldNames lists each repeated string name once', () => {
+    expect(duplicateFieldNames([{ name: 'a' }, { name: 'b' }, { name: 'a' }, { name: 'a' }, { name: 'b' }, { label: 'x' }]))
+      .toEqual(['a', 'b']);
+    expect(duplicateFieldNames(consultationFields)).toEqual([]);
+  });
+
+  test('canonicalJson sorts object keys at every level', () => {
+    expect(canonicalJson([{ b: 1, a: { d: [{ z: 1, y: 2 }], c: null } }]))
+      .toBe('[{"a":{"c":null,"d":[{"y":2,"z":1}]},"b":1}]');
+    expect(canonicalJson({ b: 1, a: 2 })).toBe(canonicalJson({ a: 2, b: 1 }));
   });
 
   test('x_username is an ordinary field: it follows showIf and can be branched on', () => {

@@ -252,7 +252,6 @@ describe('a screen left open while the definition changes (DA round 5, M1)', () 
   test('LIFF screen opened before a fields edit; its submit is 409; reopening works', async () => {
     const { putForm, submit, savedData, currentFormVersion } = setup(showIfFields);
     const staleMark = await currentFormVersion();
-    await new Promise((r) => setTimeout(r, 2)); // updated_at has millisecond resolution
     expect((await putForm({ fields: [...showIfFields, { name: 'memo', label: 'メモ', type: 'text' }] })).status).toBe(200);
 
     expect((await submit({ topic: 'AI活用' }, staleMark)).status).toBe(409);
@@ -260,5 +259,42 @@ describe('a screen left open while the definition changes (DA round 5, M1)', () 
     // Reopened screen (fresh mark) goes through.
     expect((await submit({ topic: 'AI活用' })).status).toBe(201);
     expect(savedData()).toEqual([{ topic: 'AI活用' }]);
+  });
+});
+
+describe('formVersion follows the definition, not answer saving (DA round 6, H1)', () => {
+  test('two screens opened with the same version submit one after the other: both 201', async () => {
+    const { sqlite, submit, savedData, currentFormVersion } = setup(showIfFields);
+    // Both people open the form now; neither screen re-fetches before sending.
+    const markA = await currentFormVersion();
+    const markB = await currentFormVersion();
+    expect(markB).toBe(markA);
+    const row = () => sqlite.prepare('SELECT submit_count, updated_at FROM forms WHERE id = ?').get('form-1') as {
+      submit_count: number;
+      updated_at: string;
+    };
+    const before = row();
+
+    expect((await submit({ topic: 'AI活用' }, markA)).status).toBe(201);
+    // Saving A's answer bumped submit_count and updated_at…
+    const after = row();
+    expect(after.submit_count).toBe(before.submit_count + 1);
+    expect(after.updated_at).not.toBe(before.updated_at);
+    // …but B's screen (same definition) still goes through.
+    expect((await submit({ topic: 'プログラミング', language: 'Python' }, markB)).status).toBe(201);
+    expect(await currentFormVersion()).toBe(markA);
+    expect(savedData()).toEqual([{ topic: 'AI活用' }, { topic: 'プログラミング', language: 'Python' }]);
+  });
+
+  test('editing the fields still makes a screen opened before the edit get 409', async () => {
+    const { putForm, submit, savedData, currentFormVersion } = setup(showIfFields);
+    const mark = await currentFormVersion();
+    const edited = [showIfFields[0], { ...showIfFields[1], label: '学びたいプログラミング言語' }];
+    expect((await putForm({ fields: edited })).status).toBe(200);
+
+    const res = await submit({ topic: 'AI活用' }, mark);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe('フォームが更新されました。開き直してください');
+    expect(savedData()).toEqual([]);
   });
 });

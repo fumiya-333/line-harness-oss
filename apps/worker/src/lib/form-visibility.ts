@@ -118,7 +118,47 @@ export function conditionsEnabled(
   fields: readonly unknown[],
   state: { hasSubmitWebhook: boolean; usedByWebinar: boolean },
 ): boolean {
-  return !state.hasSubmitWebhook && !state.usedByWebinar && formHasConditions(fields);
+  return (
+    !state.hasSubmitWebhook &&
+    !state.usedByWebinar &&
+    formHasConditions(fields) &&
+    // Same-named fields cannot be told apart on screen or in the answers
+    // (definitions saved by an older worker may have them): showIf stays off.
+    duplicateFieldNames(fields).length === 0
+  );
+}
+
+/** String field names used by more than one field (each listed once). */
+export function duplicateFieldNames(fields: readonly unknown[]): string[] {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const field of fields) {
+    const name = fieldName(field);
+    if (name === null) continue;
+    if (seen.has(name)) duplicates.add(name);
+    seen.add(name);
+  }
+  return [...duplicates];
+}
+
+/**
+ * JSON with object keys sorted at every level, so the same definition always
+ * serializes the same way (used for the form version hash).
+ */
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(sortKeys(value)) ?? 'null';
+}
+
+function sortKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeys);
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = Object.create(null);
+    for (const key of Object.keys(value).sort()) {
+      out[key] = sortKeys((value as Record<string, unknown>)[key]);
+    }
+    return out;
+  }
+  return value;
 }
 
 /** Unifies line breaks (CRLF / CR → LF), as HTML does for attribute values. */

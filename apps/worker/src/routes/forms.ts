@@ -29,7 +29,9 @@ import type {
 import type { Env } from '../index.js';
 import { awardActivityMileage } from '../services/activity-mileage.js';
 import {
+  canonicalJson,
   conditionsEnabled,
+  duplicateFieldNames,
   evaluateFormVisibility,
   formHasConditions,
   normalizeAnswer,
@@ -152,6 +154,16 @@ function parseStoredFields(fieldsJson: string | null | undefined): unknown[] {
 async function showIfEnabledFor(db: D1Database, form: DbForm, fields: unknown[]): Promise<boolean> {
   const hasSubmitWebhook = Boolean(form.on_submit_webhook_url);
   if (hasSubmitWebhook || !formHasConditions(fields)) return false;
+  const duplicates = duplicateFieldNames(fields);
+  if (duplicates.length > 0) {
+    // Same-named fields cannot be told apart on screen or in the answers, so
+    // showIf stays off (9c089f1 behaviour). The definition needs fixing.
+    // Only the form id and field names are logged, never answers or secrets.
+    console.warn(
+      `[forms] showIf disabled for form ${form.id}: duplicate field names ${JSON.stringify(duplicates)}; fix the form definition`,
+    );
+    return false;
+  }
   const usedByWebinar = await isFormUsedByWebinar(db, form.id);
   return conditionsEnabled(fields, { hasSubmitWebhook, usedByWebinar });
 }
@@ -160,21 +172,26 @@ async function showIfEnabledFor(db: D1Database, form: DbForm, fields: unknown[])
 const FORM_CHANGED_MESSAGE = 'フォームが更新されました。開き直してください';
 
 /**
- * Mark of the definition a LIFF screen was built from: whether showIf took
- * effect and the form's updated_at. Returned by the public GET and sent back
- * on submit. Any showIf-relevant change alters it: fields / webhook edits
- * bump updated_at, and a webinar CTA linked or unlinked flips the bit.
+ * Mark of the definition a LIFF screen was built from: `v2:<1|0>:<hash>`,
+ * where 1/0 is whether showIf took effect and the hash is the first 16 hex
+ * digits of SHA-256 over the canonical JSON of `fields` (everything display
+ * and submit checks depend on). Returned by the public GET and sent back on
+ * submit. It changes when the fields change or a webhook / webinar CTA turns
+ * showIf on or off — but not when answers are saved (submit_count and
+ * updated_at change on every submit, so they are deliberately not part of it).
  */
-function formVersionMark(form: DbForm, showIfEnabled: boolean): string {
-  return `v1:${showIfEnabled ? 1 : 0}:${form.updated_at}`;
+async function formVersionMark(fields: unknown[], showIfEnabled: boolean): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalJson(fields)));
+  const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  return `v2:${showIfEnabled ? 1 : 0}:${hex.slice(0, 16)}`;
 }
 
 function serializePublicForm(
   row: DbForm,
   consultationWebinarSlug: string | null = null,
   showIfEnabled = false,
+  formVersion: string | null = null,
 ) {
-  const formVersion = formVersionMark(row, showIfEnabled);
   return {
     id: row.id,
     name: row.name,
@@ -262,13 +279,17 @@ forms.get('/api/forms/:id', async (c) => {
     if (!form) {
       return c.json({ success: false, error: 'Form not found' }, 404);
     }
-    const data = c.get('staff')
-      ? serializeForm(form, { liffId: (await resolveDefaultLineAccount(c.env.DB))?.liff_id ?? null })
-      : serializePublicForm(
-          form,
-          await consultationWebinarSlugForForm(c.env.DB, id),
-          await showIfEnabledFor(c.env.DB, form, parseStoredFields(form.fields)),
-        );
+    let data;
+    if (c.get('staff')) {
+      data = serializeForm(form, { liffId: (await resolveDefaultLineAccount(c.env.DB))?.liff_id ?? null });
+    } else {
+      const slug = await consultationWebinarSlugForForm(c.env.DB, id);
+      const fields = parseStoredFields(form.fields);
+      // If this lookup fails, the GET fails (500) rather than serving the
+      // form with showIfEnabled: false.
+      const showIfEnabled = await showIfEnabledFor(c.env.DB, form, fields);
+      data = serializePublicForm(form, slug, showIfEnabled, await formVersionMark(fields, showIfEnabled));
+    }
     return c.json({ success: true, data });
   } catch (err) {
     console.error('GET /api/forms/:id error:', err);
@@ -603,14 +624,17 @@ forms.post('/api/forms/:id/submit', async (c) => {
 
     // The definition the screen was built from must still be the current one
     // when showIf is involved: either it takes effect now, or the screen was
-    // built while it did (mark "v1:1:…"). Otherwise answers could be judged
+    // built while it did (mark "v2:1:…"). Otherwise answers could be judged
     // against conditions the person never saw. Nothing is saved; reopening
     // the form loads the current definition. Forms without showIf (and
     // screens that never used it, e.g. the webinar player or older LIFF
     // screens) do not send or need the mark, exactly as before.
     const sentMark = typeof body.formVersion === 'string' ? body.formVersion : null;
-    const screenUsedShowIf = sentMark !== null && sentMark.startsWith('v1:1:');
-    if ((showIfEnabled || screenUsedShowIf) && sentMark !== formVersionMark(form, showIfEnabled)) {
+    const screenUsedShowIf = sentMark !== null && sentMark.startsWith('v2:1:');
+    if (
+      (showIfEnabled || screenUsedShowIf) &&
+      sentMark !== (await formVersionMark(Array.isArray(fields) ? fields : [], showIfEnabled))
+    ) {
       return c.json({ success: false, error: FORM_CHANGED_MESSAGE }, 409);
     }
     let visible: boolean[] | null = null;

@@ -52,6 +52,7 @@ vi.mock('../services/activity-mileage.js', () => ({
 }));
 
 import { forms } from './forms.js';
+import { canonicalJson } from '../lib/form-visibility.js';
 
 // 個別相談フォーム: 相談テーマで「AI活用」を選んだらプログラミングの項目は出さない。
 const consultationFields = [
@@ -126,6 +127,7 @@ function env() {
     } as Env['Bindings'],
     prepare,
     bind,
+    first,
   };
 }
 
@@ -819,25 +821,57 @@ describe('formVersion: answers must come from the definition the screen showed',
   const CHANGED = 'フォームが更新されました。開き直してください';
   const answers = { name: '山田太郎', topic: 'AI活用', ai_tools: 'Claude' };
 
-  test('the public GET returns a mark of the definition (showIf bit + updated_at)', async () => {
+  /** v2:<1|0>:<first 16 hex of SHA-256 over the canonical fields JSON>. */
+  async function expectedMark(fields: unknown[], on: boolean): Promise<string> {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalJson(fields)));
+    const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    return `v2:${on ? 1 : 0}:${hex.slice(0, 16)}`;
+  }
+
+  test('the public GET returns a hash of the fields and the showIf bit', async () => {
     const { bindings } = env();
-    expect(await currentFormVersion(bindings)).toBe(`v1:1:${baseForm.updated_at}`);
-    mocks.getFormById.mockResolvedValue({
-      ...baseForm,
-      fields: JSON.stringify([{ name: 'name', label: 'お名前', type: 'text' }]),
-    });
-    expect(await currentFormVersion(bindings)).toBe(`v1:0:${baseForm.updated_at}`);
+    const mark = await currentFormVersion(bindings);
+    expect(mark).toMatch(/^v2:1:[0-9a-f]{16}$/);
+    expect(mark).toBe(await expectedMark(consultationFields, true));
+
+    const plain = [{ name: 'name', label: 'お名前', type: 'text' }];
+    mocks.getFormById.mockResolvedValue({ ...baseForm, fields: JSON.stringify(plain) });
+    expect(await currentFormVersion(bindings)).toBe(await expectedMark(plain, false));
+  });
+
+  test('the mark ignores updated_at / submit_count and key order, but follows the fields', async () => {
+    const { bindings } = env();
+    const original = await currentFormVersion(bindings);
+
+    // Saving answers bumps submit_count and updated_at: same mark.
+    mocks.getFormById.mockResolvedValue({ ...baseForm, submit_count: 99, updated_at: '2026-12-31T23:59:59.999+09:00' });
+    expect(await currentFormVersion(bindings)).toBe(original);
+
+    // Same definition with keys in another order: same mark.
+    const reordered = consultationFields.map((f) =>
+      Object.fromEntries(Object.entries(f).reverse()),
+    );
+    mocks.getFormById.mockResolvedValue({ ...baseForm, fields: JSON.stringify(reordered) });
+    expect(await currentFormVersion(bindings)).toBe(original);
+
+    // Any change to the fields (here: one option) changes it.
+    const edited = consultationFields.map((f) =>
+      f.name === 'language' ? { ...f, options: ['Python', 'Go'] } : f,
+    );
+    mocks.getFormById.mockResolvedValue({ ...baseForm, fields: JSON.stringify(edited) });
+    expect(await currentFormVersion(bindings)).not.toBe(original);
   });
 
   test('the current mark is accepted', async () => {
     const { bindings } = env();
-    const res = await submit(bindings, answers, `v1:1:${baseForm.updated_at}`);
+    const res = await submit(bindings, answers, await expectedMark(consultationFields, true));
     expect(res.status).toBe(201);
   });
 
   test.each([
-    ['a mark from an older definition', `v1:1:2026-07-01T00:00:00+09:00`],
-    ['a mark from when showIf was off', `v1:0:${baseForm.updated_at}`],
+    ['a mark from an older definition', 'v2:1:0000000000000000'],
+    ['a mark from when showIf was off', 'v2:0:0000000000000000'],
+    ['an old-format mark', `v1:1:${baseForm.updated_at}`],
     ['no mark (e.g. the webinar player or an older LIFF screen)', null],
     ['a mark that is not a string', 123 as unknown as string],
   ])('on a showIf form, %s → 409 and nothing is saved', async (_label, mark) => {
@@ -852,7 +886,7 @@ describe('formVersion: answers must come from the definition the screen showed',
 
   test('a screen built while showIf was on gets 409 after showIf turned off (CTA linked)', async () => {
     const { bindings } = env();
-    const mark = await currentFormVersion(bindings); // v1:1:…
+    const mark = await currentFormVersion(bindings); // v2:1:…
     mocks.isFormUsedByWebinar.mockResolvedValue(true); // now off
     const res = await submit(bindings, answers, mark);
     expect(res.status).toBe(409);
@@ -867,18 +901,65 @@ describe('formVersion: answers must come from the definition the screen showed',
     });
     const { bindings } = env();
     expect((await submit(bindings, { name: '山田太郎' }, null)).status).toBe(201);
-    expect((await submit(bindings, { name: '山田太郎' }, 'v1:0:stale')).status).toBe(201);
+    expect((await submit(bindings, { name: '山田太郎' }, 'v2:0:stale')).status).toBe(201);
     expect((await submit(bindings, { name: '山田太郎' }, 'garbage')).status).toBe(201);
+  });
+
+  test('if only the webinar-CTA lookup fails, the public GET is 500 (never a 200 with showIfEnabled: false)', async () => {
+    const { bindings, first } = env();
+    mocks.isFormUsedByWebinar.mockRejectedValue(new Error('D1 unavailable'));
+    const res = await app().request('/api/forms/form-1', {}, bindings);
+    // The consultation slug lookup (env().first) ran and succeeded first.
+    expect(first).toHaveBeenCalled();
+    expect(res.status).toBe(500);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body).toEqual({ success: false, error: 'Internal server error' });
+    expect(JSON.stringify(body)).not.toContain('showIfEnabled');
   });
 
   test('if the webinar-CTA lookup fails, submit is 500 and nothing is saved', async () => {
     const { bindings, bind } = env();
     mocks.isFormUsedByWebinar.mockRejectedValue(new Error('D1 unavailable'));
-    const res = await submit(bindings, answers, `v1:1:${baseForm.updated_at}`);
+    const res = await submit(bindings, answers, await expectedMark(consultationFields, true));
     expect(res.status).toBe(500);
     expect(mocks.createFormSubmission).not.toHaveBeenCalled();
     expect(metadataWrites(bind)).toEqual([]);
     expect(mocks.dispatchLineProxyLocally).not.toHaveBeenCalled();
+  });
+});
+
+describe('duplicate field names turn showIf off at run time (definitions saved elsewhere)', () => {
+  const dupFields = [
+    { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', 'プログラミング'] },
+    { name: 'detail', label: 'AIの詳細', type: 'text', required: true, showIf: { field: 'topic', in: ['AI活用'] } },
+    { name: 'detail', label: 'プログラミングの詳細', type: 'text', required: true, showIf: { field: 'topic', in: ['プログラミング'] } },
+  ];
+
+  test('the public GET says showIfEnabled: false, submit behaves as 9c089f1, and one warning line is logged', async () => {
+    mocks.getFormById.mockResolvedValue({ ...baseForm, fields: JSON.stringify(dupFields) });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { bindings } = env();
+
+    const res = await app().request('/api/forms/form-1', {}, bindings);
+    const data = ((await res.json()) as { data: { showIfEnabled: boolean; formVersion: string } }).data;
+    expect(data.showIfEnabled).toBe(false);
+    expect(data.formVersion).toMatch(/^v2:0:/);
+    // No CTA lookup needed once the definition is known to be ambiguous.
+    expect(mocks.isFormUsedByWebinar).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toBe(
+      '[forms] showIf disabled for form form-1: duplicate field names ["detail"]; fix the form definition',
+    );
+
+    // Submit (no mark, like the webinar player or a 9c089f1 screen): every
+    // required field is required and nothing is dropped.
+    const all = { topic: 'AI活用', detail: '共通の答え', extra: 'kept' };
+    const ok = await submit(bindings, all, null);
+    expect(ok.status).toBe(201);
+    expect(savedSubmission()).toEqual(all);
+    // The warning only carries the form id and field names, never answers.
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('共通の答え');
+    warn.mockRestore();
   });
 });
 
