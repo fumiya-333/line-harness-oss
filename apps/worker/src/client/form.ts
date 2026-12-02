@@ -15,6 +15,7 @@ import {
   formFieldWrapperAttrs,
   normalizeAnswer,
   type FormFieldShowIf,
+  type FormFieldType,
 } from '../lib/form-visibility.js';
 
 declare const liff: {
@@ -33,7 +34,7 @@ const FORM_VERSION = '2.2.0'; // cache buster
 interface FormField {
   name: string;
   label: string;
-  type: 'text' | 'email' | 'tel' | 'number' | 'textarea' | 'select' | 'radio' | 'checkbox' | 'date';
+  type: FormFieldType;
   required?: boolean;
   options?: string[];
   placeholder?: string;

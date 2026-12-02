@@ -139,6 +139,7 @@ interface FormField {
 - webhook との併用、ウェビナー CTA が使っているフォームへの追加（上の「書き込み時の拒否」）
 - `name` が空でない文字列でない項目がある（`name` の無い項目・空文字・数値など。画面でもサーバでも項目を区別できないため）
 - `name` の重複
+- `type` が SDK の `FormField.type`（`text`・`email`・`tel`・`number`・`textarea`・`select`・`radio`・`checkbox`・`date`）のどれでもない（`hidden`・未指定・文字列以外など。画面で答えられない欄になるため）
 - `name` に制御文字（U+0000〜U+001F、U+007F）が入っている（HTML が改行などを書き換えるため、画面で項目を見つけられなくなる）
 - `name` が `__proto__`・`constructor`・`prototype`（オブジェクトの予約キーと衝突するため）
 - 選択肢（`options`）か `showIf.in` の値に、LF 以外の制御文字（U+0000〜U+0009、U+000B〜U+001F、U+007F。CR を含む）が入っている（判定では CR を LF にそろえるが、保存時に早めに知らせる）

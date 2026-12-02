@@ -649,6 +649,14 @@ describe('save-time validation of showIf (POST / PUT /api/forms)', () => {
       /contains a control character/,
     ],
     [
+      'a conditional required field of type "hidden"',
+      [
+        { name: 'topic', label: 't', type: 'radio', options: ['A', 'B'] },
+        { name: 'secret', label: '隠し', type: 'hidden', required: true, showIf: { field: 'topic', in: ['A'] } },
+      ],
+      /"secret" has an unsupported type/,
+    ],
+    [
       'a reserved name (__proto__)',
       [
         { name: '__proto__', label: 'p', type: 'text' },
@@ -1007,6 +1015,18 @@ describe('stored definitions that fail the save-time check keep showIf off (DA r
       /"x_username" must be of type "text"/,
     ],
     [
+      'a conditional required field of type "hidden"',
+      [
+        { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', 'プログラミング'] },
+        { name: 'secret', label: '隠し項目', type: 'hidden', required: true, showIf: { field: 'topic', in: ['AI活用'] } },
+        { name: 'note', label: 'メモ', type: 'text', required: true, showIf: { field: 'topic', in: ['プログラミング'] } },
+      ],
+      { topic: 'AI活用', secret: 'x' },
+      { topic: 'AI活用', secret: 'x', note: 'kept' },
+      'メモ は必須項目です',
+      /"secret" has an unsupported type/,
+    ],
+    [
       'a required checkbox with options: [] in a branch',
       [
         { name: 'topic', label: '相談テーマ', type: 'radio', required: true, options: ['AI活用', 'プログラミング'] },
@@ -1069,6 +1089,33 @@ describe('stored definitions that fail the save-time check keep showIf off (DA r
     }, bindings);
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: string }).error).toMatch(warning);
+  });
+});
+
+describe('the type check only applies to forms that use showIf', () => {
+  test('a form without showIf may still have type "hidden" (saved and submitted as before)', async () => {
+    const plain = [
+      { name: 'name', label: 'お名前', type: 'text', required: true },
+      { name: 'campaign', label: 'キャンペーン', type: 'hidden' },
+    ];
+    mocks.createForm.mockImplementation(async (_db, input: { fields: string }) => ({ ...baseForm, fields: input.fields }));
+    const { bindings } = env();
+    const created = await app(true).request('/api/forms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'f', fields: plain }),
+    }, bindings);
+    expect(created.status).toBe(201);
+
+    mocks.getFormById.mockResolvedValue({ ...baseForm, fields: JSON.stringify(plain) });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await currentFormVersion(bindings)).toMatch(/^v2:0:/);
+    expect(warn).not.toHaveBeenCalled(); // no showIf → nothing to warn about
+    const data = { name: '山田太郎', campaign: 'spring' };
+    const ok = await submit(bindings, data, null);
+    expect(ok.status).toBe(201);
+    expect(savedSubmission()).toEqual(data);
+    warn.mockRestore();
   });
 });
 

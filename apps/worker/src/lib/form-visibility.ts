@@ -359,7 +359,20 @@ export function validateFieldConditions(
   return fieldDefinitionError(fields);
 }
 
-const CHOICE_TYPES: ReadonlySet<unknown> = new Set(['radio', 'select', 'checkbox']);
+/**
+ * The field types the LIFF form can render as an input a person can answer.
+ * Must equal `FormField['type']` in packages/sdk/src/types.ts (the worker
+ * cannot import the SDK; form-visibility.test.ts reads that file and fails
+ * if the two lists differ).
+ */
+export const FORM_FIELD_TYPES = [
+  'text', 'email', 'tel', 'number', 'textarea', 'select', 'radio', 'checkbox', 'date',
+] as const;
+export type FormFieldType = (typeof FORM_FIELD_TYPES)[number];
+const FORM_FIELD_TYPE_SET: ReadonlySet<unknown> = new Set<unknown>(FORM_FIELD_TYPES);
+
+/** Choice types (a subset of FORM_FIELD_TYPES) that need options. */
+const CHOICE_TYPES: ReadonlySet<unknown> = new Set<FormFieldType>(['radio', 'select', 'checkbox']);
 
 /**
  * The single strict check of a definition that uses showIf. The save-time
@@ -388,6 +401,9 @@ export function fieldDefinitionError(fields: readonly unknown[]): string | null 
       return `fields: duplicate field name "${name}" (names must be unique when showIf is used)`;
     }
     names.add(name);
+    if (!FORM_FIELD_TYPE_SET.has(def.type)) {
+      return `fields: "${name}" has an unsupported type (one of ${FORM_FIELD_TYPES.join(', ')} is required when showIf is used)`;
+    }
     if (name === 'x_username' && def.type !== 'text') {
       return 'fields: "x_username" must be of type "text" (the LIFF form always renders it as a text input)';
     }

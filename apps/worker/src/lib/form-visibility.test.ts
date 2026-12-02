@@ -1,9 +1,12 @@
 import { describe, expect, test } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   canonicalJson,
   conditionsEnabled,
   duplicateFieldNames,
   evaluateFormVisibility,
+  FORM_FIELD_TYPES,
   fieldDefinitionError,
   formHasConditions,
   normalizeAnswer,
@@ -338,7 +341,7 @@ describe('validateFieldConditions (save-time check)', () => {
     expect(validateFieldConditions(dup, { hasSubmitWebhook: true })).toBeNull();
     expect(validateFieldConditions(undefined, noWebhook)).toBeNull();
     expect(validateFieldConditions('not-an-array', noWebhook)).toBeNull();
-    expect(validateFieldConditions([{ name: 'a', showIf: null }], { hasSubmitWebhook: true })).toBeNull();
+    expect(validateFieldConditions([{ name: 'a', type: 'text', showIf: null }], { hasSubmitWebhook: true })).toBeNull();
   });
 
   test('names without control characters (including U+0080 and non-ASCII) are fine', () => {
@@ -349,12 +352,12 @@ describe('validateFieldConditions (save-time check)', () => {
   });
 
   test('control characters are not checked on forms without showIf', () => {
-    expect(validateFieldConditions([{ name: 'a\rb' }], noWebhook)).toBeNull();
+    expect(validateFieldConditions([{ name: 'a\rb' , type: 'text'}], noWebhook)).toBeNull();
   });
 
   test('storedFieldsHaveConditions reads stored JSON safely', () => {
     expect(storedFieldsHaveConditions(JSON.stringify(consultationFields))).toBe(true);
-    expect(storedFieldsHaveConditions(JSON.stringify([{ name: 'a' }]))).toBe(false);
+    expect(storedFieldsHaveConditions(JSON.stringify([{ name: 'a' , type: 'text'}]))).toBe(false);
     expect(storedFieldsHaveConditions('not json')).toBe(false);
     expect(storedFieldsHaveConditions(null)).toBe(false);
     expect(storedFieldsHaveConditions(undefined)).toBe(false);
@@ -386,30 +389,30 @@ describe('validateFieldConditions (save-time check)', () => {
       ],
       /duplicate field name "note"/,
     ],
-    ['a CR in a name', [{ name: 'a' }, { name: 'a\rb', showIf: { field: 'a', in: ['x'] } }], /contains a control character/],
-    ['a LF in a name', [{ name: 'a\nb' }, { name: 'c', showIf: { field: 'a\nb', in: ['x'] } }], /contains a control character/],
-    ['a NUL in a name', [{ name: 'a\u0000' }, { name: 'c', showIf: { field: 'a\u0000', in: ['x'] } }], /contains a control character/],
-    ['a DEL in a name', [{ name: 'a\u007f' }, { name: 'c', showIf: { field: 'a\u007f', in: ['x'] } }], /contains a control character/],
-    ['__proto__ name', [{ name: 'a' }, { name: '__proto__', showIf: { field: 'a', in: ['x'] } }], /"__proto__" is reserved/],
-    ['constructor name', [{ name: 'constructor' }, { name: 'b', showIf: { field: 'constructor', in: ['x'] } }], /"constructor" is reserved/],
-    ['prototype name', [{ name: 'prototype' }, { name: 'b', showIf: { field: 'a', in: ['x'] } }], /"prototype" is reserved/],
-    ['a CR in an option', [{ name: 'a', type: 'radio', options: ['A\rB'] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /an option of "a" contains a control character/],
-    ['a TAB in an option', [{ name: 'a', type: 'radio', options: ['A\tB'] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /an option of "a" contains a control character/],
-    ['a CR in showIf.in', [{ name: 'a', type: 'radio', options: ['A'] }, { name: 'b', showIf: { field: 'a', in: ['A\r'] } }], /a showIf.in value on "b" contains a control character/],
-    ['a DEL in showIf.in', [{ name: 'a', type: 'radio', options: ['A'] }, { name: 'b', showIf: { field: 'a', in: ['A\u007f'] } }], /a showIf.in value on "b" contains a control character/],
-    ['blank option', [{ name: 'a', type: 'checkbox', options: ['A', ' '] }, { name: 'b', showIf: { field: 'a', in: ['A'] } }], /"a" needs at least one option, all non-blank strings/],
-    ['field not a string', [{ name: 'a' }, { name: 'b', showIf: { field: 1, in: ['x'] } }], /invalid showIf on "b"/],
-    ['in not an array', [{ name: 'a' }, { name: 'b', showIf: { field: 'a', in: 'x' } }], /invalid showIf on "b"/],
-    ['in with non-strings', [{ name: 'a' }, { name: 'b', showIf: { field: 'a', in: [1] } }], /invalid showIf on "b"/],
-    ['showIf not an object', [{ name: 'a' }, { name: 'b', showIf: 'a' }], /invalid showIf on "b"/],
-    ['unknown field', [{ name: 'a' }, { name: 'b', showIf: { field: 'zzz', in: ['x'] } }], /unknown field "zzz"/],
-    ['self reference', [{ name: 'a', showIf: { field: 'a', in: ['x'] } }], /refers to itself/],
+    ['a CR in a name', [{ name: 'a' , type: 'text'}, { name: 'a\rb', type: 'text', showIf: { field: 'a', in: ['x'] } }], /contains a control character/],
+    ['a LF in a name', [{ name: 'a\nb' , type: 'text'}, { name: 'c', type: 'text', showIf: { field: 'a\nb', in: ['x'] } }], /contains a control character/],
+    ['a NUL in a name', [{ name: 'a\u0000' , type: 'text'}, { name: 'c', type: 'text', showIf: { field: 'a\u0000', in: ['x'] } }], /contains a control character/],
+    ['a DEL in a name', [{ name: 'a\u007f' , type: 'text'}, { name: 'c', type: 'text', showIf: { field: 'a\u007f', in: ['x'] } }], /contains a control character/],
+    ['__proto__ name', [{ name: 'a' , type: 'text'}, { name: '__proto__', type: 'text', showIf: { field: 'a', in: ['x'] } }], /"__proto__" is reserved/],
+    ['constructor name', [{ name: 'constructor' , type: 'text'}, { name: 'b', type: 'text', showIf: { field: 'constructor', in: ['x'] } }], /"constructor" is reserved/],
+    ['prototype name', [{ name: 'prototype' , type: 'text'}, { name: 'b', type: 'text', showIf: { field: 'a', in: ['x'] } }], /"prototype" is reserved/],
+    ['a CR in an option', [{ name: 'a', type: 'radio', options: ['A\rB'] }, { name: 'b', type: 'text', showIf: { field: 'a', in: ['A'] } }], /an option of "a" contains a control character/],
+    ['a TAB in an option', [{ name: 'a', type: 'radio', options: ['A\tB'] }, { name: 'b', type: 'text', showIf: { field: 'a', in: ['A'] } }], /an option of "a" contains a control character/],
+    ['a CR in showIf.in', [{ name: 'a', type: 'radio', options: ['A'] }, { name: 'b', type: 'text', showIf: { field: 'a', in: ['A\r'] } }], /a showIf.in value on "b" contains a control character/],
+    ['a DEL in showIf.in', [{ name: 'a', type: 'radio', options: ['A'] }, { name: 'b', type: 'text', showIf: { field: 'a', in: ['A\u007f'] } }], /a showIf.in value on "b" contains a control character/],
+    ['blank option', [{ name: 'a', type: 'checkbox', options: ['A', ' '] }, { name: 'b', type: 'text', showIf: { field: 'a', in: ['A'] } }], /"a" needs at least one option, all non-blank strings/],
+    ['field not a string', [{ name: 'a' , type: 'text'}, { name: 'b', type: 'text', showIf: { field: 1, in: ['x'] } }], /invalid showIf on "b"/],
+    ['in not an array', [{ name: 'a' , type: 'text'}, { name: 'b', type: 'text', showIf: { field: 'a', in: 'x' } }], /invalid showIf on "b"/],
+    ['in with non-strings', [{ name: 'a' , type: 'text'}, { name: 'b', type: 'text', showIf: { field: 'a', in: [1] } }], /invalid showIf on "b"/],
+    ['showIf not an object', [{ name: 'a' , type: 'text'}, { name: 'b', type: 'text', showIf: 'a' }], /invalid showIf on "b"/],
+    ['unknown field', [{ name: 'a' , type: 'text'}, { name: 'b', type: 'text', showIf: { field: 'zzz', in: ['x'] } }], /unknown field "zzz"/],
+    ['self reference', [{ name: 'a', type: 'text', showIf: { field: 'a', in: ['x'] } }], /refers to itself/],
     [
       'cycle',
       [
-        { name: 'a', showIf: { field: 'c', in: ['x'] } },
-        { name: 'b', showIf: { field: 'a', in: ['x'] } },
-        { name: 'c', showIf: { field: 'b', in: ['x'] } },
+        { name: 'a', type: 'text', showIf: { field: 'c', in: ['x'] } },
+        { name: 'b', type: 'text', showIf: { field: 'a', in: ['x'] } },
+        { name: 'c', type: 'text', showIf: { field: 'b', in: ['x'] } },
       ],
       /form a cycle/,
     ],
@@ -469,6 +472,41 @@ describe('fieldDefinitionError: one strict check for save time and run time', ()
     expect(fieldDefinitionError(fields as unknown[])).toMatch(message);
     expect(validateFieldConditions(fields, { hasSubmitWebhook: false })).toMatch(message);
     expect(conditionsEnabled(fields as unknown[], { hasSubmitWebhook: false, usedByWebinar: false })).toBe(false);
+  });
+
+  test.each([
+    ['hidden', 'hidden'],
+    ['missing', undefined],
+    ['not a string', 5],
+    ['a different case', 'Text'],
+    ['an empty string', ''],
+  ])('rejects a field whose type is %s', (_label, type) => {
+    const fields = [
+      ...ok,
+      { name: 'secret', label: '隠し', required: true, ...(type === undefined ? {} : { type }), showIf: { field: 'topic', in: ['AI活用'] } },
+    ];
+    expect(fieldDefinitionError(fields)).toBe(
+      'fields: "secret" has an unsupported type (one of text, email, tel, number, textarea, select, radio, checkbox, date is required when showIf is used)',
+    );
+    expect(conditionsEnabled(fields, { hasSubmitWebhook: false, usedByWebinar: false })).toBe(false);
+  });
+
+  test('every SDK FormField type is accepted', () => {
+    for (const type of FORM_FIELD_TYPES) {
+      const field = ['radio', 'select', 'checkbox'].includes(type)
+        ? { name: 'f', label: 'f', type, options: ['A'] }
+        : { name: 'f', label: 'f', type };
+      expect(fieldDefinitionError([...ok, field])).toBeNull();
+    }
+  });
+
+  test('FORM_FIELD_TYPES equals FormField["type"] in packages/sdk/src/types.ts', () => {
+    const sdk = readFileSync(join(process.cwd(), '../../packages/sdk/src/types.ts'), 'utf8');
+    const block = sdk.slice(sdk.indexOf('export interface FormField {'));
+    const union = /\n\s*type:\s*([^\n]+)/.exec(block)?.[1] ?? '';
+    const sdkTypes = [...union.matchAll(/'([^']+)'/g)].map((m) => m[1]);
+    expect(sdkTypes.length).toBeGreaterThan(0);
+    expect([...FORM_FIELD_TYPES].sort()).toEqual([...sdkTypes].sort());
   });
 
   test('x_username as text is fine', () => {
